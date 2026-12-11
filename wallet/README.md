@@ -62,6 +62,10 @@ Point the wallet at your node in **Settings → Consensus Node** (default
   On the phone a restore shows the first sync full screen and resumes it if the
   connection drops; Home says when a scan stopped short, and every payment first brings
   the wallet up to date so a coin spent from another device is not offered again.
+  The scan reads every transaction on the chain, whoever it is for (that is what keeps
+  the node from learning which are yours). It asks the node's compact scan feed first
+  (`/scan`: the same transactions with their proofs removed, about a thousandth of the
+  bytes) and reads whatever the feed does not cover from the node itself.
 
 Verified end-to-end against the live chain: fund → hidden send → scan/receive →
 double-spend rejection (see `scratchpad/onchain-e2e`). Requires the node to be
