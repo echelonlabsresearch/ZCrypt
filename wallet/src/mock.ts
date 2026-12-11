@@ -48,6 +48,7 @@ const DATA: Record<string, unknown> = {
   unlock_wallet: null,
   lock_wallet: null,
   get_address: ZC,
+  restore_wallet: { address: ZC, seed_phrase: "" },
   get_balance: { total: 1_234_567_890, coin_count: 3, scan_height: 227_510 },
   held_assets: [
     { asset_id: "0", ticker: "ZCRYPT", decimals: 6, balance: 1_234_567_890 },
@@ -112,6 +113,8 @@ const DATA: Record<string, unknown> = {
   },
   save_settings: null,
   node_status: { connected: true, height: 227_512, app: "zcrypt-registry", version: "2.0.0", error: "" },
+  // `&tor=found`: a local Tor proxy answers, so the first-run question offers it.
+  tor_detect: new URLSearchParams(window.location.search).get("tor") === "found" ? "127.0.0.1:9050" : "",
   tor_status: { enabled: false, reachable: false, node_routed: false, bridge_routed: false, proxy: "127.0.0.1:9050", detail: "" },
   chain_pin: "zcrypt-1",
   my_assets: [],
@@ -285,7 +288,9 @@ export function installMock() {
     invoke: async (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
       await new Promise((r) => setTimeout(r, 80));
       // `&slow=1`: a payment takes about as long as on a phone, so its screen can be seen.
-      if (slow && ["scan_onchain", "send_onchain", "send_stealth", "create_bearer", "mobile_create", "claim_bearer", "receive_coin"].includes(cmd)) await new Promise((r) => setTimeout(r, 2600));
+      if (slow && ["scan_onchain", "send_onchain", "send_stealth", "create_bearer", "mobile_create", "create_wallet", "restore_wallet", "unlock_wallet", "claim_bearer", "receive_coin"].includes(cmd)) await new Promise((r) => setTimeout(r, 2600));
+      // `&syncfail=1`: the chain scan stops early, so the "Sync incomplete" state can be seen.
+      if (cmd === "scan_onchain" && new URLSearchParams(window.location.search).has("syncfail")) return { success: false, error: "the node stopped answering at block 181,204" } satisfies Resp;
       if (cmd === "plugin:barcode-scanner|check_permissions" || cmd === "plugin:barcode-scanner|request_permissions") return { camera: "granted" };
       if (cmd === "plugin:barcode-scanner|scan") {
         await new Promise((r) => setTimeout(r, 2500)); // a browser has no camera layer: pretend a code was read

@@ -552,6 +552,38 @@ export default function Rewards({
     );
   }
 
+  /** Delegating from a wallet that already runs a validator: the right half of the setup board on its own. */
+  function delegateMore() {
+    return (
+      <section className="rewards-dash">
+        <h2>Delegate to another validator</h2>
+        <p className="rewards-lead">
+          Your own validator's stake cannot be topped up while it is bonded. Stake with another validator earns a share of its rewards, minus its commission, and takes 10 days to return.
+        </p>
+        {vals.length === 0 ? (
+          <div className="warn">No bonded validators to delegate to yet.</div>
+        ) : (
+          <select value={selVal} onChange={(e) => setSelVal(e.target.value)} aria-label="Validator">
+            {vals.map((v) => (
+              <option key={v.pubkey} value={v.pubkey}>
+                {shortPk(v.pubkey)} · {fmt(Number(v.stake))} staked · {v.commission_pct}%
+              </option>
+            ))}
+          </select>
+        )}
+        <div className="field" style={{ marginTop: "0.8rem" }}>
+          <span className="rewards-k">ZCRYPT to delegate</span>
+          <input value={delAmt} onChange={(e) => setDelAmt(e.target.value)} inputMode="numeric" aria-label="Amount to delegate" />
+        </div>
+        <div className="rewards-actions">
+          <button className="btn-primary btn-block" disabled={delBusy || !selVal || vals.length === 0} onClick={delegate}>
+            {delBusy ? "Delegating…" : "Delegate"}
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   function setupBoard() {
     const keyPreview = nodeKey ? `${nodeKey.slice(0, 28)}…` : "VALIDATOR_KEY=…";
     return (
@@ -735,12 +767,27 @@ export default function Rewards({
           </section>
         </div>
       ) : (
-        <div className={mode === "setup" ? "rewards-stage wide" : "rewards-stage single"}>
+        <div className={mode === "run" ? "rewards-stage single" : "rewards-stage wide"}>
           {err && <div className="msg err">{err}</div>}
           {identErr && <div className="msg err">{identErr}</div>}
           {delLoadErr && mode === "run" && <div className="msg err">{delLoadErr}</div>}
           {pendingPanel()}
-          {mode === "run" && ident ? validatorDash(ident) : mode === "del" ? delegateDash() : setupBoard()}
+          {mode === "run" && ident ? (
+            <>
+              {validatorDash(ident)}
+              {delegateMore()}
+            </>
+          ) : mode === "del" ? (
+            <>
+              {/* What is staked comes first; staking more stays one scroll below it. */}
+              <div className="rewards-stage single">{delegateDash()}</div>
+              <h3 className="rewards-more">Stake more</h3>
+              <p className="rewards-more-sub">Delegate again, to the same validator or another one, or run a validator of your own.</p>
+              {setupBoard()}
+            </>
+          ) : (
+            setupBoard()
+          )}
           {feeCard()}
         </div>
       )}

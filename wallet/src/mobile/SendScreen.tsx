@@ -5,6 +5,7 @@ import ScanOverlay, { addressFromQr } from "./ScanOverlay";
 import Success from "./Success";
 import Waiting from "./Waiting";
 import { useAuth } from "./MobileApp";
+import { bringUpToDate, SEND_STEP1_LINE, SEND_STEP_PCT } from "../lib/sync";
 
 type Mode = "address" | "bearer";
 const FEE = 10_000; // 0.01 ZCRYPT in base units
@@ -105,16 +106,8 @@ export default function SendScreen({ active, onSent }: { active: boolean; onSent
       setReview(false);
       const bearer = mode === "bearer";
       setStage({ step: 1, pretty, bearer });
-      // Step 1: spend only from an up-to-date view. A first sync still running, or a
-      // scan that cannot finish, stops the payment here with nothing sent.
-      const job = await call<{ running: boolean }>("index_job").catch(() => ({ running: false }));
-      if (job.running) throw new Error("Your wallet is still syncing with the chain. Nothing was sent; try again when the sync has finished.");
-      try {
-        await call("scan_onchain");
-      } catch {
-        throw new Error("Could not bring this wallet up to date with the chain, so nothing was sent. Check your connection and try again.");
-      }
-      const fresh = await call<HeldAsset[]>("held_assets");
+      // Step 1: spend only from an up-to-date view.
+      const fresh = await bringUpToDate();
       setAssets(fresh);
       const have = fresh.find((a) => a.asset_id === asset.asset_id)?.balance ?? 0;
       if (base > have) throw new Error(`Your ${asset.ticker} balance changed: part of it was spent from another device. Nothing was sent.`);
@@ -288,13 +281,13 @@ export default function SendScreen({ active, onSent }: { active: boolean; onSent
           title={stage.bearer ? `Preparing ${stage.pretty}` : `Sending ${stage.pretty}`}
           subtitle={
             stage.step === 1
-              ? "Checking your wallet against the chain."
+              ? SEND_STEP1_LINE
               : stage.bearer
                 ? "Building the zero-knowledge proofs on this phone and minting the coin."
                 : "Building the zero-knowledge proof on this phone and sending it to the network."
           }
           hint="Keep the app open. This takes a few seconds."
-          pct={stage.step === 1 ? 25 : 70}
+          pct={SEND_STEP_PCT[stage.step]}
           icon="send"
           caption={`Step ${stage.step} of 2`}
         />

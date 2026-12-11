@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { call, fmt, fmtAsset, trunc, copySensitive, clearSensitiveClipboard, noteActivity, LOCKED_EVENT, usdtRedeemProgress, usdtRedeems, type RewardNotice } from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 import Balance from "./components/Balance";
@@ -10,10 +10,15 @@ import Mint from "./components/Mint";
 import Rewards from "./components/Rewards";
 import AssetSwap from "./components/AssetSwap";
 import Buy from "./components/Buy";
+import SyncScreen from "./mobile/SyncScreen";
+import Waiting from "./mobile/Waiting";
+import { announceArrivals, type NodeStatus, type SyncView } from "./lib/sync";
+import type { HeldAsset } from "./lib/api";
 import Settings from "./components/Settings";
+import TorAsk, { torQuestionOwed } from "./components/TorAsk";
 
 type Tab = "balance" | "buy" | "receive" | "send" | "history" | "mint" | "rewards" | "swap" | "settings";
-type Mode = "loading" | "choose" | "create" | "restore" | "seed" | "unlock" | "ready";
+type Mode = "loading" | "choose" | "create" | "restore" | "seed" | "tor" | "sync" | "unlock" | "ready";
 
 interface Toast {
   id: number;
@@ -37,7 +42,7 @@ interface PendingSecret {
   created: number;
 }
 
-const VERSION = "0.2.11";
+const VERSION = "0.2.12";
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("loading");
@@ -57,7 +62,6 @@ export default function App() {
   const [confirmed, setConfirmed] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [recovering, setRecovering] = useState(false);
   const [err, setErr] = useState("");
   // Persistent-banner state (wallet H2): a failed post-action save, and secrets the wallet
   // still owes the user (bearer tokens / stealth notes) until they are dismissed.
@@ -71,27 +75,85 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
   }, []);
 
+  // Where the wallet stands against the chain, shown on the portfolio the way the phone
+  // shows it: the block read up to, a scan in progress, and a scan that stopped early.
+  const [node, setNode] = useState<NodeStatus | null>(null);
+  const [cursor, setCursor] = useState(0);
+  const [readingAt, setReadingAt] = useState(0);
+  const [syncing, setSyncing] = useState(false);
+  const [syncErr, setSyncErr] = useState("");
+  // One scan at a time. A second request while one is reading the chain waits for that one.
+  const scanRun = useRef<Promise<void> | null>(null);
+
+  const loadLocal = useCallback(async () => {
+    const b = await call<{ total: number; scan_height?: number }>("get_balance");
+    setBalance(b.total);
+    if (b.scan_height !== undefined) setCursor(b.scan_height);
+  }, []);
+
+  const scan = useCallback(
+    (quiet: boolean): Promise<void> => {
+      if (!quiet) setSyncing(true);
+      if (scanRun.current) return scanRun.current;
+      // A scan that stops early keeps what it found and says so; hiding that would show
+      // an out-of-date balance as if it were current.
+      const p = call("scan_onchain")
+        .then(() => setSyncErr(""))
+        .catch((e) => setSyncErr(String(e instanceof Error ? e.message : e)))
+        .then(() => loadLocal())
+        .then(() => call<HeldAsset[]>("held_assets"))
+        .then((held) => announceArrivals(toast, held))
+        .catch(() => {})
+        .finally(() => {
+          scanRun.current = null;
+          setSyncing(false);
+        });
+      scanRun.current = p;
+      return p;
+    },
+    [loadLocal, toast]
+  );
+
   const refresh = useCallback(async () => {
     try {
       // Show locally-known address + balance IMMEDIATELY (no network on this path).
       const a = await call<string>("get_address");
       setAddress(a);
-      const b = await call<{ total: number }>("get_balance");
-      setBalance(b.total);
-      // Scan the chain for incoming coins (no-op if no node), then refresh the balance.
-      // Awaited here so a Refresh button can spin until the number is final; the start-up
-      // call does not await it, so showing the wallet never blocks — the scan holds no lock
-      // across its network I/O, so the UI stays responsive while it runs.
-      await call("scan_onchain")
-        .then(async () => {
-          const b2 = await call<{ total: number }>("get_balance");
-          setBalance(b2.total);
-        })
-        .catch(() => {});
+      await loadLocal();
+      call<NodeStatus>("node_status").then(setNode).catch(() => setNode({ connected: false, height: 0, error: "" }));
+      // Scan the chain for incoming coins, then refresh the balance. Awaited here so a
+      // Refresh button can spin until the number is final; the start-up call does not
+      // await it, so showing the wallet never blocks.
+      await scan(false);
     } catch {
       /* locked */
     }
-  }, []);
+  }, [loadLocal, scan]);
+
+  // Keep reading the chain while the wallet is open, so a payment shows up by itself.
+  useEffect(() => {
+    if (mode !== "ready") return;
+    const t = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      call<NodeStatus>("node_status").then(setNode).catch(() => {});
+      void scan(true);
+    }, 20000);
+    return () => clearInterval(t);
+  }, [mode, scan]);
+
+  // While a scan runs, follow how far it has read.
+  useEffect(() => {
+    if (!syncing) {
+      setReadingAt(0);
+      return;
+    }
+    const t = setInterval(() => {
+      call<{ scanning_at?: number }>("get_balance").then((b) => setReadingAt(b.scanning_at ?? 0)).catch(() => {});
+    }, 1500);
+    return () => clearInterval(t);
+  }, [syncing]);
+
+  const sync: SyncView = { node, cursor, readingAt, syncing, syncErr };
 
   // Settings' "Rescan from genesis" asks for a balance refresh once its scan is done.
   useEffect(() => {
@@ -223,6 +285,16 @@ export default function App() {
     }
   }
 
+  // The first time the wallet is about to read the chain, it asks: with Tor or without.
+  // `enter` is how every path into the wallet gets there, so the question comes first.
+  const [afterTor, setAfterTor] = useState<"sync" | "ready">("ready");
+  async function enter(next: "sync" | "ready") {
+    if (await torQuestionOwed()) {
+      setAfterTor(next);
+      setMode("tor");
+    } else setMode(next);
+  }
+
   async function doCreate() {
     setErr("");
     if (pw.length < 8) return setErr("Password must be at least 8 characters.");
@@ -248,23 +320,15 @@ export default function App() {
     try {
       // 1) Rebuild the account from the recovery phrase.
       await call("restore_wallet", { password: pw, mnemonic: mnemonicIn.trim() });
-      // 2) Recover the coins: scan the chain for notes addressed to this account.
-      //    (-1 = couldn't reach a node; 0 = none found yet; N = recovered N coins.)
-      setRecovering(true);
-      const found = await call<number>("scan_onchain").catch(() => -1);
-      setMode("ready");
-      if (found > 0) {
-        toast("Wallet Restored", `Recovered ${found} coin${found === 1 ? "" : "s"} from the chain.`);
-      } else if (found === 0) {
-        toast("Wallet Restored", "Account ready — no coins found yet. If you expect a balance, set your node in Settings and tap Refresh.");
-      } else {
-        toast("Wallet Restored", "Account ready. Couldn't reach a node to scan for coins — set it in Settings, then tap Refresh.");
-      }
+      // 2) Recover the coins: the first sync reads the whole chain, so it gets a screen of
+      //    its own with a progress ring, the coins found so far, and, when the connection
+      //    drops, the reason and a way to continue from where it stopped.
+      setMnemonicIn("");
+      await enter("sync");
     } catch (e) {
       setErr(String(e));
     } finally {
       setBusy(false);
-      setRecovering(false);
     }
   }
 
@@ -273,7 +337,7 @@ export default function App() {
     setBusy(true);
     try {
       await call("unlock_wallet", { password: pw });
-      setMode("ready");
+      await enter("ready");
     } catch (e) {
       setErr("Wrong password.");
     } finally {
@@ -333,6 +397,48 @@ export default function App() {
     );
   }
 
+  if (mode === "sync") {
+    return (
+      <div className="app">
+        <Fog />
+        <div className="gate">
+          <SyncScreen onDone={() => setMode("ready")} />
+        </div>
+      </div>
+    );
+  }
+  // Creating or restoring takes a few seconds of key work: a screen of its own, as on the phone.
+  if (busy && mode === "create") {
+    return (
+      <div className="app">
+        <Fog />
+        <div className="gate">
+          <Waiting icon="shield" title="Creating your wallet" subtitle="Generating your post-quantum keys on this computer." hint="Keep the wallet open. This takes a few seconds." />
+        </div>
+      </div>
+    );
+  }
+  if (busy && mode === "restore") {
+    // A restore goes straight on to the sync screen, so it starts as that screen at 0%.
+    return (
+      <div className="app">
+        <Fog />
+        <div className="gate">
+          <Waiting title="Restoring your wallet" subtitle="Rebuilding your keys from the recovery phrase." hint="Keep the app open. A full restore reads the whole chain and takes a few minutes." pct={0} caption="syncing" />
+        </div>
+      </div>
+    );
+  }
+  if (busy && mode === "unlock") {
+    return (
+      <div className="app">
+        <Fog />
+        <div className="gate">
+          <Waiting icon="shield" title="Unlocking your wallet" subtitle="Opening the wallet with your password." hint="This takes a moment." />
+        </div>
+      </div>
+    );
+  }
   if (mode !== "ready") {
     return (
       <div className="app">
@@ -372,7 +478,7 @@ export default function App() {
                 </div>
                 {err && <div className="msg err">{err}</div>}
                 <button className="btn-primary btn-block" disabled={busy} onClick={doCreate}>
-                  {busy ? "Generating…" : "Generate Wallet"}
+                  Generate Wallet
                 </button>
                 <div style={{ marginTop: "0.8rem" }}>
                   <button className="btn-link" onClick={() => setMode("choose")}>← Back</button>
@@ -395,11 +501,11 @@ export default function App() {
                   <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} />
                 </div>
                 <div style={{ fontSize: "0.8rem", opacity: 0.7, marginBottom: "0.2rem" }}>
-                  After restoring, your coins are recovered by scanning the chain — make sure your node is set in Settings first.
+                  After restoring, your coins are recovered by scanning the chain. This reads the whole chain and can take a few minutes; the next screen shows the progress.
                 </div>
                 {err && <div className="msg err">{err}</div>}
                 <button className="btn-primary btn-block" disabled={busy} onClick={doRestore}>
-                  {recovering ? "Recovering your coins…" : busy ? "Restoring…" : "Restore Wallet"}
+                  Restore Wallet
                 </button>
                 <div style={{ marginTop: "0.8rem" }}>
                   <button className="btn-link" onClick={() => setMode("choose")}>← Back</button>
@@ -435,11 +541,13 @@ export default function App() {
                   <input type="checkbox" style={{ width: "auto" }} checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
                   I have saved my recovery phrase securely.
                 </label>
-                <button className="btn-primary btn-block" disabled={!confirmed} onClick={() => setMode("ready")}>
+                <button className="btn-primary btn-block" disabled={!confirmed} onClick={() => void enter("ready")}>
                   Continue to Wallet
                 </button>
               </div>
             )}
+
+            {mode === "tor" && <TorAsk onDone={() => setMode(afterTor)} />}
 
             {mode === "unlock" && (
               <div className="password-form">
@@ -455,7 +563,7 @@ export default function App() {
                 </div>
                 {err && <div className="msg err">{err}</div>}
                 <button className="btn-primary btn-block" disabled={busy} onClick={doUnlock}>
-                  {busy ? "Unlocking…" : "Unlock Wallet"}
+                  Unlock Wallet
                 </button>
               </div>
             )}
@@ -539,7 +647,7 @@ export default function App() {
 
       <main className="main">
         <div style={{ display: tab === "balance" ? "block" : "none" }}>
-          <Balance balance={balance} onRefresh={refresh} />
+          <Balance balance={balance} onRefresh={refresh} sync={sync} />
         </div>
         <div style={{ display: tab === "buy" ? "block" : "none" }}>
           <Buy active={tab === "buy"} onBought={(a) => { refresh(); toast("ZCRYPT Bought", `+${fmt(a)} ZCRYPT arrived from the sale desk`); }} />

@@ -19,6 +19,7 @@ import { listen } from "@tauri-apps/api/event";
 import Success from "../mobile/Success";
 import Waiting from "../mobile/Waiting";
 import { Btn } from "../mobile/ui";
+import { bringUpToDate, SEND_STEP1_LINE, SEND_STEP_PCT } from "../lib/sync";
 
 type Deliver = "normal" | "stealth" | "bearer" | "external";
 
@@ -66,7 +67,7 @@ type SendWhat = "bearer" | "note" | "payment" | "btc" | "to-eth" | "to-btc";
 
 type Phase =
   | { kind: "form" }
-  | { kind: "busy"; what: SendWhat }
+  | { kind: "busy"; what: SendWhat; step?: 1 | 2; pretty?: string }
   | { kind: "handoff"; what: "bearer" | "note"; pretty: string; file: string; filename: string }
   | { kind: "sent"; what: "payment" | "btc" | "to-btc"; pretty: string; detail?: string }
   | { kind: "started"; pretty: string; detail: string }
@@ -75,7 +76,7 @@ type Phase =
 const BUSY_COPY: Record<SendWhat, { title: string; subtitle: string }> = {
   bearer: {
     title: "Creating the coin",
-    subtitle: "Building the coin file on this computer. This takes a few seconds.",
+    subtitle: "Building the zero-knowledge proofs on this computer and minting the coin.",
   },
   note: {
     title: "Creating the note",
@@ -83,7 +84,7 @@ const BUSY_COPY: Record<SendWhat, { title: string; subtitle: string }> = {
   },
   payment: {
     title: "Sending payment",
-    subtitle: "Checking the chain and building the proof on this computer. This takes a few seconds.",
+    subtitle: "Building the zero-knowledge proof on this computer and sending it to the network.",
   },
   btc: {
     title: "Sending bitcoin",
@@ -239,6 +240,19 @@ export default function Send({
     return e instanceof Error ? e.message : String(e);
   }
 
+  /**
+   * Step 1 of a payment inside the chain: bring the wallet up to date and make sure the
+   * amount is still there, so a coin spent from another device is caught before the proof
+   * is built. Leaves the screen on step 2.
+   */
+  async function upToDate(what: SendWhat, base: number, pretty: string) {
+    setPhase({ kind: "busy", what, step: 1, pretty });
+    const fresh = await bringUpToDate();
+    const have = fresh.find((a) => a.asset_id === asset.asset_id)?.balance ?? 0;
+    if (base > have) throw new Error(`Your ${asset.ticker} balance changed: part of it was spent from another device. Nothing was sent.`);
+    setPhase({ kind: "busy", what, step: 2, pretty });
+  }
+
   async function submit() {
     setErr("");
     // A typo stays on the form. The spinner starts only once the payment itself is in flight,
@@ -277,6 +291,8 @@ export default function Send({
         if (base < bridge.min_amount) throw new Error(`The smallest amount that can go to Ethereum is ${fmtAsset(bridge.min_amount, bridge.decimals)} ${asset.ticker}.`);
         started = true;
         const mine = ++run.current;
+        // A merge of the coins, when one is needed, reports here; nothing left from an earlier run.
+        setLive(null);
         setPhase({ kind: "busy", what: "to-eth" });
         let r;
         try {
@@ -339,7 +355,7 @@ export default function Send({
 
       if (deliver === "bearer") {
         started = true;
-        setPhase({ kind: "busy", what: "bearer" });
+        await upToDate("bearer", base, pretty);
         const token = await call<string>("create_bearer", { amount: base, assetId: asset.asset_id });
         setAmount("");
         onSent();
@@ -347,7 +363,7 @@ export default function Send({
         setPhase({ kind: "handoff", what: "bearer", pretty, file: token, filename: coinFileName("bearer") });
       } else if (deliver === "stealth") {
         started = true;
-        setPhase({ kind: "busy", what: "note" });
+        await upToDate("note", base, pretty);
         const r = await call<{ file: string }>("send_stealth", {
           recipient: recipient.trim(),
           amount: base,
@@ -360,7 +376,7 @@ export default function Send({
         setPhase({ kind: "handoff", what: "note", pretty, file: r.file, filename: coinFileName("note") });
       } else {
         started = true;
-        setPhase({ kind: "busy", what: "payment" });
+        await upToDate("payment", base, pretty);
         await call("send_onchain", { recipient: recipient.trim(), amount: base, assetId: asset.asset_id });
         setAmount("");
         setRecipient("");
@@ -455,7 +471,7 @@ export default function Send({
         <Waiting
           icon="send"
           title={copy.title}
-          subtitle={copy.subtitle}
+          subtitle={live?.phase || copy.subtitle}
           hint="Keep the wallet open. You can leave this screen: History shows the progress."
           foot={
             <Btn
@@ -470,6 +486,19 @@ export default function Send({
               Follow it in History
             </Btn>
           }
+        />
+      );
+    }
+    // A payment inside the chain has two steps, the same two the phone shows.
+    if (phase.step) {
+      return (
+        <Waiting
+          icon="send"
+          title={phase.what === "payment" ? `Sending ${phase.pretty}` : `Preparing ${phase.pretty}`}
+          subtitle={phase.step === 1 ? SEND_STEP1_LINE : copy.subtitle}
+          hint="Keep the wallet open. This takes a few seconds."
+          pct={SEND_STEP_PCT[phase.step]}
+          caption={`Step ${phase.step} of 2`}
         />
       );
     }
