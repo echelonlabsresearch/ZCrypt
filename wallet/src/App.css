@@ -970,6 +970,46 @@ label {
   gap: 1rem;
   margin-bottom: 1.2rem;
 }
+.dash-head .sync-line {
+  margin-left: auto;
+}
+.sync-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+.sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-green);
+  flex: none;
+}
+.sync-dot.warn {
+  background: var(--color-yellow);
+}
+.sync-dot.off {
+  background: currentColor;
+  opacity: 0.4;
+}
+.sync-dot.busy {
+  animation: sync-pulse 1s ease-in-out infinite;
+}
+@keyframes sync-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+.msg.sync-behind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0 0 1.2rem;
+}
 .asset-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
@@ -1728,7 +1768,7 @@ details.card.guide[open] > summary {
   aspect-ratio: 1;
   filter: drop-shadow(0 18px 50px rgba(53, 224, 255, 0.22));
 }
-.m-sync-ring svg {
+.m-sync-ring > svg {
   width: 100%;
   height: 100%;
   transform: rotate(-90deg);
@@ -3086,4 +3126,48 @@ details.card.guide[open] > summary {
   padding: 0;
   border: 0;
   background: none;
+}
+
+/* ---------- first run: with Tor or without ---------- */
+.tor-ask {
+  max-width: 520px;
+  text-align: left;
+}
+.tor-ask h2 {
+  margin: 0 0 0.6rem;
+}
+.tor-ask p {
+  font-size: 0.9rem;
+  line-height: 1.5;
+  margin: 0 0 1rem;
+}
+.tor-ask-state {
+  border-left: 3px solid var(--zc-line-strong);
+  padding-left: 0.8rem;
+}
+.tor-ask-state.ok {
+  border-left-color: var(--color-green);
+}
+.tor-ask-state.warn {
+  border-left-color: var(--color-yellow);
+}
+.tor-ask .tor-ask-foot {
+  margin: 1rem 0 0;
+  opacity: 0.6;
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+/* ---------- staking: more stake under an existing position ---------- */
+.rewards-more {
+  margin: 2.2rem 0 0.3rem;
+  font-size: 1.3rem;
+  font-weight: 600;
+  text-align: center;
+}
+.rewards-more-sub {
+  margin: 0 0 1.2rem;
+  text-align: center;
+  color: var(--color-text-dim);
+  font-size: 0.88rem;
 }

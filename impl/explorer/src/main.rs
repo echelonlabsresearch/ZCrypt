@@ -5,10 +5,14 @@
 //! burn that an observer really sees, and names the hidden fields (amount, parties, asset)
 //! explicitly, so the explorer demonstrates the privacy instead of papering over it.
 //!
+//! It also serves the compact scan feed (see `scan`): `/scan?from=A&to=B` answers with
+//! the delivered transactions of those heights, proofs removed, for wallets.
+//!
 //!   zcrypt-explorer                      # node http://localhost:26657, listen :8080
 //!   EXPLORER_NODE=http://localhost:46657 EXPLORER_PORT=9000 zcrypt-explorer
 
 mod decode;
+mod scan;
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -273,7 +277,7 @@ fn json_ok(s: TcpStream, v: &Value) {
     respond(s, "200 OK", "application/json", v.to_string().as_bytes());
 }
 
-fn handle(mut s: TcpStream, node: &str) {
+fn handle(mut s: TcpStream, node: &str, feed: &scan::Feed) {
     let mut buf = [0u8; 2048];
     let n = match s.read(&mut buf) {
         Ok(n) => n,
@@ -288,6 +292,13 @@ fn handle(mut s: TcpStream, node: &str) {
         "/api/overview" => json_ok(s, &api_overview(node)),
         "/api/assets" => json_ok(s, &api_assets(node)),
         "/api/validators" => json_ok(s, &api_validators(node)),
+        "/scan" | "/api/scan" => {
+            let arg = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)).and_then(|v| v.parse::<i64>().ok());
+            match (arg("from="), arg("to=")) {
+                (Some(from), Some(to)) => json_ok(s, &feed.answer(from, to)),
+                _ => respond(s, "400 Bad Request", "text/plain", b"from and to are heights"),
+            }
+        }
         "/api/blocks" => {
             let count = query
                 .split('&')
@@ -311,9 +322,10 @@ fn main() {
     let port: u16 = std::env::var("EXPLORER_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind explorer port");
     println!("ZCrypt explorer on http://localhost:{port}  (node {node})");
+    let feed = scan::Feed::start(&node);
     for stream in listener.incoming().flatten() {
-        let node = node.clone();
-        std::thread::spawn(move || handle(stream, &node));
+        let (node, feed) = (node.clone(), feed.clone());
+        std::thread::spawn(move || handle(stream, &node, &feed));
     }
 }
 

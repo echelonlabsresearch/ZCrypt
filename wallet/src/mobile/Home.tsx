@@ -4,24 +4,8 @@ import { Icon, Sheet, Btn, shareFile, short } from "./ui";
 import { saveFile } from "../lib/api";
 import SettingsSheet from "./SettingsSheet";
 import { useAuth } from "./MobileApp";
+import { announceArrivals, BEHIND_BODY, BEHIND_TITLE, isBehind, type NodeStatus, syncLine, syncTone, type SyncView } from "../lib/sync";
 
-/** A row of the wallet's history, as far as the arrival notice needs it. */
-interface Arrival {
-  kind: string;
-  amount: number;
-  counterparty: string;
-  timestamp: number;
-  asset_id: string;
-  decimals: number;
-}
-/** The newest history row this phone has told its owner about (the wallet's own counter). */
-const SEEN_KEY = "zc-arrivals-seen";
-
-interface NodeStatus {
-  connected: boolean;
-  height: number;
-  error: string;
-}
 interface PendingSecret {
   id: number;
   kind: string;
@@ -59,33 +43,7 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
   // Says so when funds have arrived: a payment found by a scan, or a deposit the bridge
   // minted. It covers what came in while the app was closed too, on the next scan after it
   // opens. A first run only notes where the history stands and announces nothing.
-  const announce = useCallback(
-    async (held: HeldAsset[]) => {
-      const rows = await call<Arrival[]>("get_history").catch(() => null);
-      if (!rows || rows.length === 0) return;
-      const newest = rows.reduce((m, r) => Math.max(m, r.timestamp), 0);
-      let last: number | null = null;
-      try {
-        const raw = localStorage.getItem(SEEN_KEY);
-        last = raw === null ? null : Number(raw);
-        localStorage.setItem(SEEN_KEY, String(newest));
-      } catch {
-        return; // nowhere to remember what was said: say nothing rather than repeat it
-      }
-      if (last === null || !Number.isFinite(last)) return;
-      const since = last;
-      const fresh = rows.filter(
-        (r) => r.timestamp > since && r.amount > 0 && ((r.kind === "receive" && r.counterparty === "incoming") || r.kind === "escrow")
-      );
-      for (const r of fresh.slice(0, 3)) {
-        const a = held.find((x) => x.asset_id === r.asset_id);
-        const unit = r.asset_id === "0" ? "ZCRYPT" : a?.ticker ?? "";
-        toast("Received", `+${fmtAsset(r.amount, a?.decimals ?? r.decimals)} ${unit}`.trim());
-      }
-      if (fresh.length > 3) toast("Received", `and ${fresh.length - 3} more. See History.`);
-    },
-    [toast]
-  );
+  const announce = useCallback((held: HeldAsset[]) => announceArrivals((t, b) => toast(t, b), held), [toast]);
 
   const loadLocal = useCallback(async () => {
     const [a, b, s] = await Promise.all([
@@ -172,7 +130,8 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
   const upcoming = whitelist.filter((t) => !others.some((a) => a.ticker.toUpperCase() === t.toUpperCase()));
   const [whole, frac] = fmtAsset(native.balance, native.decimals).split(".");
 
-  const behind = !!node?.connected && syncErr !== "" && !/locked/i.test(syncErr);
+  const view: SyncView = { node, cursor, readingAt, syncing: spinning, syncErr };
+  const behind = isBehind(view);
 
   const PULL_ARM = 72;
   function pullStart(e: React.TouchEvent) {
@@ -225,8 +184,8 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
           {frac && <span style={{ color: "var(--text-2)" }}>.{frac}</span>}
         </div>
         <div className="m-hero-foot">
-          <span className={`m-dot ${!node?.connected ? "off" : behind ? "warn" : ""}`} />
-          {node === null ? "Connecting…" : !node.connected ? "Offline · last synced balance" : behind ? "Sync incomplete · balance may be out of date" : spinning ? (Math.max(readingAt, cursor) > 0 && node.height > 0 ? `Syncing · block ${Math.min(Math.max(readingAt, cursor), node.height).toLocaleString()} of ${node.height.toLocaleString()}` : "Syncing…") : cursor > 0 && node.height > 0 ? `Synced · block ${Math.min(cursor, node.height).toLocaleString()} of ${node.height.toLocaleString()}` : `Synced · block ${node.height.toLocaleString()}`}
+          <span className={`m-dot ${syncTone(view)}`} />
+          {syncLine(view)}
           <span style={{ marginLeft: "auto" }}>{coins} coin{coins === 1 ? "" : "s"}</span>
         </div>
       </div>
@@ -244,8 +203,8 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
         <div className="m-banner warn" style={{ alignItems: "center" }}>
           <Icon name="warn" size={20} />
           <div style={{ flex: 1 }}>
-            <b>Sync incomplete</b>
-            <div style={{ fontSize: 13, opacity: 0.85 }}>The wallet could not read the chain to the end, so this balance may be out of date. Nothing is lost.</div>
+            <b>{BEHIND_TITLE}</b>
+            <div style={{ fontSize: 13, opacity: 0.85 }}>{BEHIND_BODY}</div>
           </div>
           <button className="m-tag" disabled={spinning} onClick={refresh}>{spinning ? "Syncing…" : "Retry"}</button>
         </div>

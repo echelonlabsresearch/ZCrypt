@@ -603,11 +603,14 @@ pub(crate) async fn usdt_deposit_address(state: State<'_, AppState>) -> R<UsdtDe
 /// Returns once the lock is on chain and the request is made; `usdt_redeem_progress`
 /// carries it to the end.
 #[tauri::command]
-pub(crate) async fn usdt_redeem(amount: String, to: String, token: Option<String>, state: State<'_, AppState>) -> R<UsdtRedeemView> {
-    usdt_redeem_impl(&amount, &to, token.as_deref(), &state).and_then(ok)
+pub(crate) async fn usdt_redeem(amount: String, to: String, token: Option<String>, window: tauri::Window, state: State<'_, AppState>) -> R<UsdtRedeemView> {
+    let progress = |pct: u8, phase: &str| {
+        let _ = window.emit("swap-progress", serde_json::json!({ "percent": pct, "phase": phase }));
+    };
+    usdt_redeem_impl(&amount, &to, token.as_deref(), &progress, &state).and_then(ok)
 }
 
-pub(crate) fn usdt_redeem_impl(amount: &str, to: &str, token: Option<&str>, state: &State<AppState>) -> Result<UsdtRedeemView, String> {
+pub(crate) fn usdt_redeem_impl(amount: &str, to: &str, token: Option<&str>, progress: &dyn Fn(u8, &str), state: &State<AppState>) -> Result<UsdtRedeemView, String> {
     // Everything that could leave coins locked with nobody to pay for them is checked first.
     let b = bridge(state)?;
     let t = b.tok(token)?;
@@ -633,7 +636,11 @@ pub(crate) fn usdt_redeem_impl(amount: &str, to: &str, token: Option<&str>, stat
     // A withdrawal spends at most two coins. When the amount is spread over more, the wallet
     // merges them first, the way a send does, so an amount within the balance is never
     // refused for how the coins happen to be cut. Nothing is merged when two already cover it.
-    ensure_spendable(asset, want, state)?;
+    ensure_spendable_with(asset, want, state, &|n, of| {
+        progress(0, &format!("Merging your {} coins so one withdrawal can spend them ({n} of {of})", t.pin.ticker))
+    })?;
+    // Back to the screen's own line for the lock itself.
+    progress(0, "");
     let leaves = chain::fetch_leaves(&b.url)?;
     let tip = b.zc.height()?;
     let (idx, refund_acct, coins, chosen, gas_i, gas_coin, lock, payout_key) = with_wallet(state, |w| {

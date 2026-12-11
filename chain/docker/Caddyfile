@@ -11,6 +11,7 @@
 #     so nobody can push 30 MB proofs at the node through the public edge;
 #   * per-IP rate limits, tighter on broadcast (every broadcast can cost the node a STARK
 #     verification). The limits are per Caddy instance (in-memory).
+#   * /scan goes to the explorer, not the node: the compact scan feed for wallets.
 # Everything else (websocket subscriptions, mempool dumps, net_info, unsafe_*) returns 404
 # at the edge. Operators query those on the localhost-only raw RPC port.
 
@@ -111,6 +112,18 @@
 	}
 	handle @allowed {
 		reverse_proxy cometbft:26657
+	}
+	# The compact scan feed (impl/explorer/src/scan.rs): the delivered transactions of a
+	# height range with their proofs removed, which is what a wallet restoring from its
+	# seed reads instead of megabytes per transaction through /tx_search. It is served
+	# beside the RPC because a wallet knows this node by one address. Read-only, answered
+	# from the explorer's memory, and counted in the read limit above.
+	@scan {
+		method GET
+		path /scan
+	}
+	handle @scan {
+		reverse_proxy explorer:8080
 	}
 	handle @jsonrpc {
 		# CometBFT 0.38 reads the whole request under a hard-coded 10s deadline and

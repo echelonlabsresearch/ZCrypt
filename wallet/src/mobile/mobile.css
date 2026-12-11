@@ -1288,7 +1288,7 @@
   aspect-ratio: 1;
   filter: drop-shadow(0 18px 50px rgba(53, 224, 255, 0.22));
 }
-.m-sync-ring svg {
+.m-sync-ring > svg {
   width: 100%;
   height: 100%;
   transform: rotate(-90deg);

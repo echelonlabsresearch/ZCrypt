@@ -1188,9 +1188,13 @@ impl ScanFetch {
 /// of restarting from `from` (a restore-from-genesis over Tor can take many requests).
 ///
 /// Most blocks are empty, so the scan asks the node's transaction INDEX for the
-/// transactions in the range (100 per request, only the blocks that have any) instead of
-/// paging through every block header 20 at a time. A node without an index (`indexer =
-/// "null"`) falls back to the header walk.
+/// transactions in the range (only the blocks that have any) instead of paging through
+/// every block header 20 at a time. A node without an index (`indexer = "null"`) falls
+/// back to the header walk.
+///
+/// Before either, the node's compact scan feed is asked (see [`scan_blocks_compact`]): the
+/// same transactions with their proofs removed, about a thousandth of the bytes. What the
+/// feed does not cover is read from the node as above.
 pub fn scan_blocks(url: &str, from: i64, to: i64) -> ScanFetch {
     scan_blocks_reporting(url, from, to, &|_, _| {})
 }
@@ -1201,6 +1205,15 @@ pub fn scan_blocks_reporting(url: &str, from: i64, to: i64, progress: &dyn Fn(i6
     if from > to {
         return ScanFetch::empty(to);
     }
+    let (mut blocks, next) = scan_blocks_compact(base(url), from, to, progress);
+    let mut rest = scan_blocks_full(url, next, to, progress);
+    blocks.append(&mut rest.blocks);
+    rest.blocks = blocks;
+    rest
+}
+
+/// The scan straight from the node: whole transactions, proofs included.
+pub(crate) fn scan_blocks_full(url: &str, from: i64, to: i64, progress: &dyn Fn(i64, i64)) -> ScanFetch {
     match scan_blocks_indexed(url, from, to, progress) {
         Ok(f) => f,
         Err(e) => {
@@ -1208,6 +1221,84 @@ pub fn scan_blocks_reporting(url: &str, from: i64, to: i64, progress: &dyn Fn(i6
             scan_blocks_walk(url, from, to, progress)
         }
     }
+}
+
+/// How long a node that did not answer the compact feed is left alone before it is asked
+/// again. Most refreshes read a handful of blocks; a node without the feed should not cost
+/// each of them a failed request.
+const COMPACT_RETRY_S: u64 = 600;
+const COMPACT_TIMEOUT_S: u64 = 60;
+
+/// Read `[from, to]` from the compact scan feed at `feed` (the node's address; a public
+/// node serves the feed at `/scan` beside its RPC). Returns the tx-bearing blocks of the
+/// part the feed covered and the first height it did NOT cover, which is `from` when the
+/// node has no feed. The caller reads from that height on from the node itself.
+///
+/// The feed serves each delivered transaction through `zcrypt_core::compact`: the proofs
+/// are cut out and every byte the scan reads is where it was, so the blocks returned here
+/// go through the same scan as whole ones. The feed is trusted exactly as the node's RPC
+/// already is, to say which transactions were delivered; it is the same operator at the
+/// same address, and it is told nothing but a height range.
+pub fn scan_blocks_compact(feed: &str, from: i64, to: i64, progress: &dyn Fn(i64, i64)) -> (Vec<(i64, Vec<Vec<u8>>)>, i64) {
+    use std::sync::Mutex;
+    static NO_FEED: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let end = to - INDEX_LAG_BLOCKS;
+    let skip = |g: &Option<(String, std::time::Instant)>| matches!(g, Some((u, at)) if u == feed && at.elapsed().as_secs() < COMPACT_RETRY_S);
+    if from > end || NO_FEED.lock().map(|g| skip(&g)).unwrap_or(false) {
+        return (Vec::new(), from);
+    }
+    let mut rows: Vec<IndexedTx> = Vec::new();
+    let mut lo = from;
+    while lo <= end {
+        let u = format!("{feed}/scan?from={lo}&to={end}");
+        let page = get_json_retry_with(&u, COMPACT_TIMEOUT_S).and_then(|v| compact_page(&v, lo, end));
+        match page {
+            // The feed has not indexed this far yet (it follows the tip a little behind).
+            Ok((covered, _)) if covered < lo => break,
+            Ok((covered, got)) => {
+                rows.extend(got);
+                lo = covered + 1;
+                progress(covered, to);
+            }
+            Err(e) => {
+                if lo == from {
+                    if let Ok(mut g) = NO_FEED.lock() {
+                        *g = Some((feed.to_string(), std::time::Instant::now()));
+                    }
+                } else {
+                    eprintln!("[scan] compact feed stopped at height {lo} ({e}); reading the rest from the node");
+                }
+                break;
+            }
+        }
+    }
+    (group_indexed_txs(rows), lo)
+}
+
+/// One answer of the compact feed to "heights `lo..=end`": the height it covers up to and
+/// the transactions of `lo..=covered`. Anything that is not exactly that is an error, so a
+/// malformed or out-of-range answer is never scanned and never moves the cursor: every
+/// transaction must lie inside the covered range, in chain order.
+fn compact_page(v: &Value, lo: i64, end: i64) -> Result<(i64, Vec<IndexedTx>), String> {
+    let covered = v["covered_to"].as_i64().ok_or("compact feed: no covered_to")?;
+    if covered < lo - 1 || covered > end {
+        return Err(format!("compact feed: covered_to {covered} is outside {lo}..{end}"));
+    }
+    let txs = v["txs"].as_array().ok_or("compact feed: no txs")?;
+    let mut rows: Vec<IndexedTx> = Vec::with_capacity(txs.len());
+    for t in txs {
+        let h = t[0].as_i64().ok_or("compact feed: row without a height")?;
+        let i = t[1].as_u64().and_then(|i| u32::try_from(i).ok()).ok_or("compact feed: row without a position")?;
+        let raw = t[2].as_str().and_then(|s| B64.decode(s).ok()).ok_or_else(|| format!("compact feed height {h}: undecodable tx"))?;
+        if h < lo || h > covered {
+            return Err(format!("compact feed: a transaction at height {h} is outside {lo}..{covered}"));
+        }
+        if rows.last().is_some_and(|(ph, pi, _)| (*ph, *pi) >= (h, i)) {
+            return Err(format!("compact feed: transactions out of order at height {h}"));
+        }
+        rows.push((h, i, raw));
+    }
+    Ok((covered, rows))
 }
 
 /// How many blocks below the tip the indexed scan leaves alone. The node indexes a block's
@@ -1606,6 +1697,45 @@ mod scan_index_tests {
         assert!(delivered_block_txs(&block, &serde_json::json!({ "error": { "message": "height 9 is not available" } }), 9).is_err());
         assert!(delivered_block_txs(&block, &serde_json::json!({}), 9).is_err());
         assert!(delivered_block_txs(&serde_json::json!({ "result": {} }), &results(&[]), 9).is_err());
+    }
+
+    #[test]
+    fn a_compact_answer_is_taken_only_when_it_is_exactly_what_was_asked() {
+        let b64 = |b: &[u8]| B64.encode(b);
+        let ans = |covered: i64, rows: &[(i64, u32, &[u8])]| {
+            let txs: Vec<Value> = rows.iter().map(|(h, i, b)| serde_json::json!([h, i, b64(b)])).collect();
+            serde_json::json!({ "from": 10, "covered_to": covered, "indexed_to": 500, "txs": txs })
+        };
+        // Covered in full, in part, and not at all.
+        let (c, rows) = compact_page(&ans(40, &[(10, 0, &[1]), (10, 1, &[2]), (33, 0, &[3])]), 10, 40).unwrap();
+        assert_eq!((c, rows.len()), (40, 3));
+        assert_eq!(group_indexed_txs(rows), vec![(10, vec![vec![1], vec![2]]), (33, vec![vec![3]])]);
+        assert_eq!(compact_page(&ans(20, &[(12, 0, &[1])]), 10, 40).unwrap().0, 20);
+        assert_eq!(compact_page(&ans(9, &[]), 10, 40).unwrap(), (9, Vec::new()));
+        // Claims more than was asked, or less than nothing.
+        assert!(compact_page(&ans(41, &[]), 10, 40).is_err());
+        assert!(compact_page(&ans(8, &[]), 10, 40).is_err());
+        // A transaction outside what the answer says it covers.
+        assert!(compact_page(&ans(20, &[(21, 0, &[1])]), 10, 40).is_err());
+        assert!(compact_page(&ans(20, &[(9, 0, &[1])]), 10, 40).is_err());
+        // Out of order, or the same position twice.
+        assert!(compact_page(&ans(40, &[(33, 0, &[1]), (10, 0, &[2])]), 10, 40).is_err());
+        assert!(compact_page(&ans(40, &[(10, 1, &[1]), (10, 1, &[2])]), 10, 40).is_err());
+        // Not the feed's shape at all (a CometBFT error body, an explorer page).
+        assert!(compact_page(&serde_json::json!({ "error": "not found" }), 10, 40).is_err());
+        assert!(compact_page(&serde_json::json!({ "covered_to": 40 }), 10, 40).is_err());
+        assert!(compact_page(&serde_json::json!({ "covered_to": 40, "txs": [[10, 0, "***"]] }), 10, 40).is_err());
+        assert!(compact_page(&serde_json::json!({ "covered_to": 40, "txs": [["10", 0, ""]] }), 10, 40).is_err());
+    }
+
+    #[test]
+    fn a_node_without_the_feed_covers_nothing() {
+        // Nothing listens here: the whole range is left to the node scan.
+        let (blocks, next) = scan_blocks_compact("http://127.0.0.1:1", 10, 500, &|_, _| {});
+        assert!(blocks.is_empty());
+        assert_eq!(next, 10);
+        // Inside the index lag there is nothing to ask the feed for.
+        assert_eq!(scan_blocks_compact("http://127.0.0.1:1", 499, 500, &|_, _| {}).1, 499);
     }
 
     #[test]

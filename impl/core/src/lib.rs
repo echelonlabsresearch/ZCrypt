@@ -23,6 +23,7 @@ pub use bitcoin;
 
 pub mod asset_registry;
 pub mod bech;
+pub mod compact;
 pub mod emission;
 pub mod hash;
 pub mod htlc_shield;

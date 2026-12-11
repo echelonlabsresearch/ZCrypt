@@ -2977,6 +2977,282 @@ mod reshape_tests {
         assert_eq!(reshape_plan(&[2 * M, 2 * M], false, 3 * M, G), ReshapePlan::Ready);
         // Fragmented: five 1s, send 3 → top-2 = 2 < 3 → consolidate.
         assert_eq!(reshape_plan(&[M, M, M, M, M], false, 3 * M, G), ReshapePlan::SelfSend(2 * M));
+        // Uneven coins: the two LARGEST are merged. (Self-sending the two smallest would be
+        // paid by the 30 alone and split it.)
+        assert_eq!(reshape_plan(&[30 * M, 11 * M, 5 * M, 4 * M], false, 45 * M, G), ReshapePlan::SelfSend(41 * M));
+    }
+
+    /// The inputs the raw send picks for `need`: the largest coin if it covers, else the two
+    /// largest. Mirrors `do_shield_send_raw`.
+    fn spend(v: &mut Vec<u64>, need: u64, out: u64) {
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        let take = if v[0] >= need { 1 } else { 2 };
+        let sum: u64 = v.drain(..take).sum();
+        assert!(sum >= need, "the plan asked for a self-send the coins cannot pay");
+        v.push(out);
+        if sum > need {
+            v.push(sum - need);
+        }
+    }
+
+    /// Follow the plan with the real input selection until it stops. Returns the passes used
+    /// and whether it ended Ready.
+    fn run(vals: &[u64], is_zcrypt: bool, amount: u64) -> (u32, bool) {
+        let mut v = vals.to_vec();
+        let mut passes = 0u32;
+        loop {
+            match reshape_plan(&v, is_zcrypt, amount, G) {
+                ReshapePlan::Ready => return (passes, true),
+                ReshapePlan::Insufficient => return (passes, false),
+                ReshapePlan::SelfSend(s) => {
+                    spend(&mut v, if is_zcrypt { s + G } else { s }, s);
+                    passes += 1;
+                    assert!(passes <= vals.len() as u32, "the reshape does not converge for {vals:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uneven_coins_merge_until_the_amount_fits() {
+        let sets: [&[u64]; 6] = [
+            &[30 * M, 11 * M, 5 * M, 4 * M],
+            &[5 * M, 4 * M, 4 * M, 3 * M],
+            &[20 * M, M, M, M, M, M, M, M],
+            &[7 * M, 7 * M, 7 * M],
+            &[100 * M, 3, 2, 1],
+            &[9 * M, 8 * M, 7 * M, 6 * M, 5 * M, 4 * M, 3 * M, 2 * M, M, M, M, M, M, M, M, M, M, M],
+        ];
+        for vals in sets {
+            let total: u64 = vals.iter().sum();
+            // Any other asset: every amount up to the whole balance ends Ready, in exactly
+            // the number of merges predicted.
+            for amount in [1, total / 3, total / 2, total - 1, total] {
+                let (passes, ready) = run(vals, false, amount);
+                assert!(ready, "{vals:?} could not pay {amount}");
+                assert_eq!(merges_needed(vals, false, amount, G), Some(passes));
+            }
+            // ZCRYPT: each merge burns gas from the same coins, so the prediction says
+            // whether the amount survives the merges, and the run agrees.
+            for amount in [1, total / 2, total.saturating_sub(vals.len() as u64 * G), total - G] {
+                let (passes, ready) = run(vals, true, amount);
+                assert_eq!(merges_needed(vals, true, amount, G), ready.then_some(passes));
+            }
+        }
+        assert_eq!(merges_needed(&[30 * M, 11 * M, 5 * M, 4 * M], false, 45 * M, G), Some(1));
+        assert_eq!(merges_needed(&[30 * M, 11 * M, 5 * M, 4 * M], false, 50 * M, G), Some(2));
+        assert_eq!(merges_needed(&[30 * M, 11 * M, 5 * M, 4 * M], false, 50 * M + 1, G), None);
+        // Three coins of 1 hold 3, but merging two burns 0.01, so 3 minus one fee is out of reach.
+        assert_eq!(merges_needed(&[M, M, M], true, 3 * M - G, G), None);
+        assert_eq!(merges_needed(&[M, M, M], true, 3 * M - 2 * G, G), Some(1));
+    }
+}
+
+/// The compact scan feed serves transactions with their proofs removed. These tests hold
+/// the one property the wallet depends on: a stripped transaction reads, through this
+/// wallet's own parsers, exactly as the whole one does.
+#[cfg(test)]
+mod compact_feed_tests {
+    use super::*;
+    use zcrypt_core::compact::strip_proofs;
+    use zcrypt_core::htlc_shield::{CoinOpening, HiddenCoin};
+
+    const BB: usize = zcrypt_shield::BLIND_BYTES;
+
+    /// Everything `scan_pass` reads from one transaction, proofs aside.
+    #[derive(Debug, PartialEq)]
+    struct View {
+        tag: u8,
+        /// (nullifiers, output commitments, notes, fee, root) of each shield tx found.
+        shields: Vec<(Vec<zcrypt_shield::Commitment>, Vec<zcrypt_shield::Commitment>, Vec<Vec<u8>>, u64, zcrypt_shield::Commitment)>,
+        /// The settlement notes at the offsets the scan reads them from.
+        notes: Vec<Option<Vec<u8>>>,
+        /// The fixed header the public-action matches read, and a mint's header after its gas.
+        head: Vec<u8>,
+        mint_head: Option<Vec<u8>>,
+        burn: Option<(u64, u64, [u8; 32], u64)>,
+        swap: Option<(u64, u64, [u8; 32], u64)>,
+    }
+
+    fn view(tx: &[u8]) -> View {
+        let tag = tx.first().copied().unwrap_or(0);
+        let body = tx.get(1..).unwrap_or(&[]);
+        let shields = shield_txs_in_tx(tx)
+            .into_iter()
+            .map(|s| (s.inputs.iter().map(|i| i.nullifier).collect(), s.output_commitments, s.enc_notes, s.fee, s.root))
+            .collect();
+        let payload = parse_gas_prefix(body).map(|(_, rest)| rest.to_vec());
+        let note = |b: &[u8], off: usize| opening_note(b, off).map(|(n, _)| n);
+        let notes = match tag {
+            0x5A => vec![payload.as_deref().and_then(|p| note(p, 120))],
+            0x64 => vec![note(body, 184)],
+            0x5D => vec![note(body, 184)],
+            0x67 => vec![note(body, 33 + 184)],
+            0x62 => {
+                let first = opening_note(body, 248);
+                let second = first.as_ref().and_then(|(_, n)| note(body, 248 + *n));
+                vec![first.map(|(n, _)| n), second]
+            }
+            _ => Vec::new(),
+        };
+        // Headers are compared up to the first byte a proof could have moved.
+        let fixed = match tag {
+            0x57 => 146 + BB,
+            0x5F => 156 + BB,
+            0x5D | 0x64 => 184,
+            0x67 => 33 + 184,
+            0x62 => 248,
+            0x6B => 248 + 32,
+            0x6A => 8 + BB,
+            0x55 | 0x59 | 0x5A => BB,
+            _ => body.len(),
+        };
+        View {
+            tag,
+            shields,
+            notes,
+            head: body[..fixed.min(body.len())].to_vec(),
+            mint_head: (tag == 0x5A).then(|| payload.as_deref().map(|p| p[..120.min(p.len())].to_vec())).flatten(),
+            burn: zcrypt_bridge::wallet_flows::parse_burn_lock_any(tag, body).map(|f| (f.asset, f.value, f.hashlock, f.timeout)),
+            swap: (tag == 0x62).then(|| bswap::parse_swap_lock(body).map(|(v, _, a, l, t, _, _)| (v, a, l, t))).flatten(),
+        }
+    }
+
+    const PROOF: usize = 40_000;
+
+    fn limbs(seed: u64) -> zcrypt_shield::Commitment {
+        core::array::from_fn(|i| zcrypt_shield::field_limb(seed.wrapping_mul(0x9e37_79b9).wrapping_add(i as u64)))
+    }
+    fn note(seed: u8) -> Vec<u8> {
+        vec![seed; zcrypt_core::kem::NOTE_WIRE_LEN]
+    }
+    fn shield(seed: u64) -> Vec<u8> {
+        shield_tx::to_bytes(&shield_tx::ShieldTx {
+            inputs: vec![shield_tx::ShieldInput { nullifier: limbs(seed) }, shield_tx::ShieldInput { nullifier: limbs(seed + 1) }],
+            output_commitments: vec![limbs(seed + 2), limbs(seed + 3), limbs(seed + 4)],
+            enc_notes: vec![note(seed as u8), note(seed as u8 + 1), note(seed as u8 + 2)],
+            fee: 10_000,
+            root: limbs(seed + 5),
+            proof: vec![0xEE; PROOF],
+        })
+    }
+    fn gas(seed: u64) -> Vec<u8> {
+        let tx = shield(seed);
+        let mut v = vec![seed as u8; BB];
+        v.extend_from_slice(&(tx.len() as u32).to_le_bytes());
+        v.extend_from_slice(&tx);
+        v
+    }
+    fn opening(seed: u64) -> Vec<u8> {
+        CoinOpening { coin: HiddenCoin { commitment: limbs(seed), enc_note: note(seed as u8) }, proof: vec![0xEE; PROOF] }.encode()
+    }
+    fn head(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+    fn tx(tag: u8, parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = vec![tag];
+        parts.iter().for_each(|p| v.extend_from_slice(p));
+        v
+    }
+
+    #[test]
+    fn a_stripped_transaction_reads_like_the_whole_one() {
+        // Every layout the scan reads, with how many shield txs the wallet must find in it.
+        let cases: Vec<(Vec<u8>, usize)> = vec![
+            (tx(0x55, &[gas(1), shield(10)]), 2),
+            (tx(0x6A, &[head(8 + BB), shield(10)]), 1),
+            (tx(0x6B, &[head(280), opening(20), opening(30), shield(10)]), 1),
+            (tx(0x59, &[gas(1), head(90)]), 1),
+            (tx(0x5A, &[gas(1), head(120), opening(20)]), 1),
+            (tx(0x64, &[head(184), opening(20), head(700)]), 0),
+            (tx(0x57, &[head(146 + BB), shield(10)]), 1),
+            (tx(0x5F, &[head(156 + BB), shield(10)]), 1),
+            (tx(0x5D, &[head(184), opening(20), gas(1), shield(10)]), 2),
+            (tx(0x5D, &[head(184), opening(20), shield(10)]), 1),
+            (tx(0x67, &[head(33 + 184), opening(20), gas(1), shield(10)]), 2),
+            (tx(0x62, &[head(248), opening(20), opening(30), gas(1), shield(10)]), 2),
+            (tx(0x58, &[head(80)]), 0),
+            (tx(0x5B, &[head(64)]), 0),
+            (tx(0x63, &[head(80)]), 0),
+        ];
+        for (full, shields) in cases {
+            let tag = full[0];
+            let whole = view(&full);
+            // The wallet's own parser finds what the layout holds: the case is a real layout.
+            assert_eq!(whole.shields.len(), shields, "tag {tag:#x}");
+            let small = strip_proofs(&full);
+            assert_eq!(view(&small), whole, "tag {tag:#x} reads differently without its proofs");
+            if shields > 0 || !whole.notes.is_empty() {
+                assert!(whole.notes.iter().all(|n| n.is_some()), "tag {tag:#x}: a note was not found");
+                assert!(small.len() * 4 < full.len(), "tag {tag:#x} kept its proofs");
+            } else {
+                assert_eq!(small, full);
+            }
+        }
+    }
+
+    /// Against a live chain: every transaction the feed serves for a height range is the
+    /// node's own transaction with its proofs removed, none missing and none added, and it
+    /// reads through the wallet's parsers as the whole one does.
+    ///
+    ///   ZCRYPT_TEST_NODE=https://rpc...  ZCRYPT_TEST_FEED=http://127.0.0.1:18080 \
+    ///   ZCRYPT_TEST_FROM=1 ZCRYPT_TEST_TO=1000000 cargo test --locked --lib -- --ignored the_feed_serves
+    #[test]
+    #[ignore = "live: needs ZCRYPT_TEST_NODE and ZCRYPT_TEST_FEED"]
+    fn the_feed_serves_what_the_node_holds() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (node, feed) = (var("ZCRYPT_TEST_NODE"), var("ZCRYPT_TEST_FEED"));
+        let from: i64 = var("ZCRYPT_TEST_FROM").parse().unwrap();
+        let to: i64 = var("ZCRYPT_TEST_TO").parse().unwrap();
+        let started = std::time::Instant::now();
+        let (compact, next) = chain::scan_blocks_compact(feed.trim_end_matches('/'), from, to, &|_, _| {});
+        let compact_secs = started.elapsed().as_secs_f64();
+        assert!(next > from, "the feed covered nothing");
+        let started = std::time::Instant::now();
+        let full = chain::scan_blocks_full(&node, from, next + 1, &|_, _| {});
+        let full_secs = started.elapsed().as_secs_f64();
+        assert!(full.error.is_none(), "node scan: {:?}", full.error);
+        assert_eq!(full.covered_to, next - 1, "the two scans cover different ranges");
+        assert_eq!(compact.iter().map(|(h, t)| (*h, t.len())).collect::<Vec<_>>(), full.blocks.iter().map(|(h, t)| (*h, t.len())).collect::<Vec<_>>());
+        let (mut whole_bytes, mut small_bytes) = (0usize, 0usize);
+        let mut by_tag: std::collections::BTreeMap<u8, (usize, usize, usize)> = Default::default();
+        for ((h, small), (_, whole)) in compact.iter().zip(&full.blocks) {
+            for (s, w) in small.iter().zip(whole) {
+                assert_eq!(*s, strip_proofs(w), "height {h}: the feed's bytes are not the node's, stripped");
+                assert_eq!(view(s), view(w), "height {h}: tag {:#x} reads differently without its proofs", w[0]);
+                whole_bytes += w.len();
+                small_bytes += s.len();
+                let e = by_tag.entry(w[0]).or_default();
+                *e = (e.0 + 1, e.1 + w.len(), e.2 + s.len());
+            }
+        }
+        for (tag, (n, w, s)) in &by_tag {
+            println!("tag {tag:#04x}: {n:>6} txs  {w:>12} bytes whole  {s:>10} bytes stripped");
+        }
+        println!("heights {from}..{}: {whole_bytes} bytes from the node in {full_secs:.1}s, {small_bytes} bytes from the feed in {compact_secs:.1}s", next - 1);
+    }
+
+    /// Against a live chain, through one address that serves both the feed and the node
+    /// (`ZCRYPT_TEST_BOTH`), with a feed that stops short of the range: the scan a wallet
+    /// runs takes the first part from the feed and the rest from the node, and the result
+    /// is the node's own scan, with no block missing or twice at the seam.
+    #[test]
+    #[ignore = "live: needs ZCRYPT_TEST_NODE and ZCRYPT_TEST_BOTH"]
+    fn a_scan_that_changes_source_midway_is_the_node_scan() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (node, both) = (var("ZCRYPT_TEST_NODE"), var("ZCRYPT_TEST_BOTH"));
+        let from: i64 = var("ZCRYPT_TEST_FROM").parse().unwrap();
+        let to: i64 = var("ZCRYPT_TEST_TO").parse().unwrap();
+        let (_, seam) = chain::scan_blocks_compact(both.trim_end_matches('/'), from, to, &|_, _| {});
+        assert!(seam > from && seam < to - 2, "the feed must cover part of {from}..{to}, it covered up to {}", seam - 1);
+        let mixed = chain::scan_blocks(&both, from, to);
+        let full = chain::scan_blocks_full(&node, from, to, &|_, _| {});
+        assert!(mixed.error.is_none() && full.error.is_none(), "{:?} {:?}", mixed.error, full.error);
+        assert_eq!(mixed.covered_to, full.covered_to);
+        let strip = |b: &[(i64, Vec<Vec<u8>>)]| b.iter().map(|(h, t)| (*h, t.iter().map(|x| strip_proofs(x)).collect::<Vec<_>>())).collect::<Vec<_>>();
+        assert!(strip(&mixed.blocks) == strip(&full.blocks), "the mixed scan is not the node scan");
+        let small = mixed.blocks.iter().filter(|(h, _)| *h < seam).count();
+        println!("seam at height {seam}: {small} blocks from the feed, {} from the node, {} in the node scan", mixed.blocks.len() - small, full.blocks.len());
     }
 }
 
@@ -3636,6 +3912,31 @@ fn socks_reachable(hostport: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when something at `hostport` answers a SOCKS5 greeting the way a proxy does. A bare
+/// open port is not enough to offer it as Tor: other programs listen on 9050 too.
+fn speaks_socks5(hostport: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let t = std::time::Duration::from_millis(800);
+    let Some(addr) = hostport.to_socket_addrs().ok().and_then(|mut a| a.next()) else { return false };
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, t) else { return false };
+    let _ = c.set_read_timeout(Some(t));
+    let _ = c.set_write_timeout(Some(t));
+    // Version 5, one method offered: no authentication. A SOCKS5 proxy answers 05 00.
+    if c.write_all(&[5, 1, 0]).is_err() {
+        return false;
+    }
+    let mut r = [0u8; 2];
+    c.read_exact(&mut r).is_ok() && r == [5, 0]
+}
+
+/// The local Tor proxy a first run can offer: the Tor daemon's port, then Tor Browser's.
+/// Empty when neither answers. It reads nothing from the wallet and changes no setting.
+#[tauri::command]
+async fn tor_detect() -> R<String> {
+    ok(["127.0.0.1:9050", "127.0.0.1:9150"].into_iter().find(|p| speaks_socks5(p)).unwrap_or("").to_string())
+}
+
 /// Live Tor status: whether it is on, whether the proxy is reachable, and whether the current
 /// node RPC and remote bridge traffic are actually being routed through it.
 #[tauri::command]
@@ -4162,16 +4463,30 @@ fn reshape_plan(vals: &[u64], is_zcrypt: bool, amount: u64, gas_fee: u64) -> Res
         if total < amount {
             return ReshapePlan::Insufficient;
         }
-        if v.len() < 3 {
-            let big = v[0];
-            let s = (big / 2).clamp(1, big.saturating_sub(1));
-            if s == 0 {
-                return ReshapePlan::Insufficient;
+        // Enough value, spread over 3+ coins: CONSOLIDATE, the same way as above. A
+        // self-send of exactly the two largest coins needs both as inputs and leaves no
+        // change, so they become one coin. (A smaller self-send would be paid by the
+        // largest coin alone and split it, leaving the wallet more fragmented.)
+        ReshapePlan::SelfSend(cover)
+    }
+}
+
+/// How many merging self-transfers `reshape_plan` asks for before a send of `amount` is
+/// ready, each one spending the two largest coins into one. `None` when the balance cannot
+/// cover the send, counting the gas every ZCRYPT merge burns out of the same balance.
+fn merges_needed(vals: &[u64], is_zcrypt: bool, amount: u64, gas_fee: u64) -> Option<u32> {
+    let mut v: Vec<u64> = vals.iter().copied().filter(|&x| x > 0).collect();
+    let mut merges = 0u32;
+    loop {
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        match reshape_plan(&v, is_zcrypt, amount, gas_fee) {
+            ReshapePlan::Ready => return Some(merges),
+            ReshapePlan::Insufficient => return None,
+            ReshapePlan::SelfSend(s) => {
+                v.drain(..2);
+                v.push(s);
+                merges += 1;
             }
-            ReshapePlan::SelfSend(s)
-        } else {
-            let n = v.len();
-            ReshapePlan::SelfSend(v[n - 1] + v[n - 2])
         }
     }
 }
@@ -4218,6 +4533,12 @@ fn confirming_asset_value(coins: &[CoinRec], leaves: &[zcrypt_shield::Commitment
 /// sees this — it just runs before the actual send. Bounded so it can never loop forever;
 /// returns a clear error only when the balance genuinely can't cover the send.
 fn ensure_spendable(asset_id: u64, amount: u64, state: &State<AppState>) -> Result<(), String> {
+    ensure_spendable_with(asset_id, amount, state, &|_, _| {})
+}
+
+/// `ensure_spendable`, telling `on_merge(n, of)` before the n-th of `of` merges starts (each
+/// one is a proof, so a caller with a progress line can say what the wait is for).
+fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on_merge: &dyn Fn(u32, u32)) -> Result<(), String> {
     let is_zcrypt = asset_id == zcrypt_shield::ASSET_ZCRYPT;
     let self_addr = {
         let g = state.wallet.lock().unwrap();
@@ -4226,18 +4547,20 @@ fn ensure_spendable(asset_id: u64, amount: u64, state: &State<AppState>) -> Resu
     };
     let mut reshapes = 0u32;
     let mut waits = 0u32;
+    // Merges planned at the first look, once any are needed.
+    let mut planned: Option<u32> = None;
     loop {
         let url = node_url(state)?;
         let leaves = chain::fetch_leaves(&url)?;
         // Non-ZCRYPT sends need a separate ZCRYPT coin for gas — check it exists.
+        let mut gas_vals: Vec<u64> = Vec::new();
         if !is_zcrypt {
-            let has_gas = {
+            gas_vals = {
                 let g = state.wallet.lock().unwrap();
                 let w = g.as_ref().ok_or("locked")?;
                 onchain_asset_values(w, &leaves, zcrypt_shield::ASSET_ZCRYPT)
-                    .iter()
-                    .any(|&v| v >= GAS_FEE)
             };
+            let has_gas = gas_vals.iter().any(|&v| v >= GAS_FEE);
             if !has_gas {
                 return Err("you need a little ZCRYPT on hand to pay the 0.01 gas fee for this transfer (on devnet, click Fund).".into());
             }
@@ -4286,10 +4609,43 @@ fn ensure_spendable(asset_id: u64, amount: u64, state: &State<AppState>) -> Resu
             // Uses the RAW send (no nested reshape) — the plan guarantees this self-send
             // is already coverable by the current coins.
             ReshapePlan::SelfSend(s) => {
-                if reshapes == 12 {
+                // Every merge burns 0.01 ZCRYPT. Before the first one, make sure the gas
+                // for all of them and for the transfer itself is there, so the wallet never
+                // pays for merges that cannot be finished.
+                let of = match planned {
+                    Some(n) => n,
+                    None => {
+                        let n = match merges_needed(&vals, is_zcrypt, amount, GAS_FEE) {
+                            Some(n) => n,
+                            None => {
+                                return Err(format!(
+                                    "your {:.6} of this asset is spread over {} coins, and merging them costs 0.01 gas each,                                      which leaves too little for this transfer. Send a smaller amount.",
+                                    vals.iter().sum::<u64>() as f64 / 1e6,
+                                    vals.iter().filter(|&&v| v > 0).count()
+                                ));
+                            }
+                        };
+                        if !is_zcrypt {
+                            let fees = n as u64 + 1;
+                            let payable: u64 = gas_vals.iter().map(|v| v / GAS_FEE).sum();
+                            if payable < fees {
+                                return Err(format!(
+                                    "this amount is spread over several coins, so the wallet has to merge them {n} time(s) first.                                      Each merge and the transfer itself cost 0.01 ZCRYPT gas, {:.2} ZCRYPT in all, and this wallet                                      has {:.2} ZCRYPT. Add ZCRYPT or send a smaller amount.",
+                                    (fees * GAS_FEE) as f64 / 1e6,
+                                    gas_vals.iter().sum::<u64>() as f64 / 1e6
+                                ));
+                            }
+                        }
+                        planned = Some(n);
+                        n
+                    }
+                };
+                // Two spare passes for a merged coin the node has not listed yet.
+                if reshapes >= of + 2 {
                     break;
                 }
                 reshapes += 1;
+                on_merge(reshapes.min(of), of);
                 do_shield_send_raw(&self_addr, s, asset_id, state, false, true)?;
                 // Pick up the self-sent coin (its note is on-chain, addressed to us).
                 if state.index_job.lock().unwrap_or_else(|e| e.into_inner()).running {
@@ -10317,7 +10673,9 @@ fn swap_redeem_btc_impl(btc: &str, payout_to: Option<&str>, progress: &dyn Fn(u8
     };
     if held >= want_total && top_two < want_total {
         progress(0, "Merging your zBTC coins so one withdrawal can spend them");
-        ensure_spendable(asset, want_total, state)?;
+        ensure_spendable_with(asset, want_total, state, &|n, of| {
+            progress(0, &format!("Merging your zBTC coins so one withdrawal can spend them ({n} of {of})"))
+        })?;
         leaves = chain::fetch_leaves(&url)?;
     }
     let (idx, refund_acct, alice_key, coins, chosen, gas_i, gas_coin, round_value, preimage, lock) = with_wallet(state, |w| {
@@ -12272,6 +12630,7 @@ pub fn run() {
             get_settings,
             save_settings,
             tor_status,
+            tor_detect,
             node_status,
             fund_onchain,
             send_onchain,

@@ -42,9 +42,18 @@ Four containers come up on one host (plus regtest bitcoind with `--profile dev`)
 |---|---|---|
 | `abci` | Rust ZCrypt state machine (unprivileged user, RocksDB on a volume) | internal only |
 | `cometbft` | consensus (CometBFT 0.38) | raw RPC `http://127.0.0.1:36657` (localhost only) |
-| `explorer` | block explorer | via Caddy at `https://$EXPLORER_DOMAIN` |
+| `explorer` | block explorer, and the compact scan feed wallets sync from | via Caddy at `https://$EXPLORER_DOMAIN`; the feed at `https://$RPC_DOMAIN/scan` |
 | `caddy` | HTTPS edge: allow-listed RPC endpoints, per-IP rate limits, 8 MB body cap | `https://$RPC_DOMAIN` |
 | `bitcoind` (dev profile) | regtest BTC for the zBTC bridge demo | RPC `127.0.0.1:18443` (credentials from `.env`) |
+
+The explorer also serves the compact scan feed. A wallet finds its coins by reading every
+delivered transaction, and a shielded transaction is megabytes of proof the wallet never
+looks at. The feed (`/scan?from=A&to=B`) answers with the same transactions, proofs removed,
+a few kilobytes each, so a wallet restored from its seed syncs in seconds. The explorer
+builds it in memory from the node's transaction index when it starts (one pass over the
+chain) and then follows the tip. A wallet whose node has no feed, or whose feed has not
+reached a height yet, reads those blocks from the node as before, so a validator does not
+need to run it.
 
 Check it's live and query state:
 
@@ -307,7 +316,7 @@ transactions in which even the input count is unobservable.
 - **Metadata at the edges.** The public nullifier set reveals *that* spends happen
   (inherent to double-spend prevention); staking, claims, mints, bridge escrows and
   swaps are transparent and name the key they act for; and a node sees the submitter's
-  IP unless the wallet's Tor routing (on by default) is enabled.
+  IP unless the wallet's Tor routing (off by default) is turned on.
 - **Anonymity grows with adoption.** The pool is as large as the coins that exist, so
   early on the crowd is small.
 - **Validator economics are real.** Bonding **pledges real shielded coins** (spent into

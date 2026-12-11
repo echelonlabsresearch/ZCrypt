@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { call, fmt, fmtAsset, HeldAsset, isWhitelisted, unbackedNote, usdtInfo, whitelistName } from "../lib/api";
+import { BEHIND_BODY, BEHIND_TITLE, isBehind, syncLine, syncTone, type SyncView } from "../lib/sync";
 
 interface BtcWallet {
   connected: boolean;
@@ -14,14 +15,13 @@ const btcFmt = (n: number) => n.toLocaleString(undefined, { minimumFractionDigit
  * in Receive, actions in Send. The Bitcoin tile asks the Esplora server about the deposit
  * address, which tells that server the address is yours, so it only runs on a click.
  */
-export default function Balance({ balance, onRefresh }: { balance: number; onRefresh: () => Promise<void> }) {
+export default function Balance({ balance, onRefresh, sync }: { balance: number; onRefresh: () => Promise<void>; sync: SyncView }) {
   const [count, setCount] = useState(0);
   const [spinning, setSpinning] = useState(false);
   // Per-tile spinners: each tile shows its number the moment its own lookup is back.
   const [zcBusy, setZcBusy] = useState(false);
   const [assetsBusy, setAssetsBusy] = useState(false);
   const [btcBusy, setBtcBusy] = useState(false);
-  const [scanning, setScanning] = useState(false);
   const [assets, setAssets] = useState<HeldAsset[]>([]);
   const [btc, setBtc] = useState<BtcWallet | null>(null);
   const [whitelist, setWhitelist] = useState<string[]>([]);
@@ -70,14 +70,11 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
     setSpinning(true);
     setZcBusy(true);
     setAssetsBusy(true);
-    setScanning(true);
     try {
       await Promise.all([
         load(),
         checkBtc(),
-        Promise.resolve(onRefresh())
-          .then(load)
-          .finally(() => setScanning(false)),
+        Promise.resolve(onRefresh()).then(load),
       ]);
     } finally {
       setSpinning(false);
@@ -95,8 +92,22 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
     <div>
       <div className="dash-head">
         <h2 className="view-title" style={{ margin: 0 }}>Portfolio</h2>
+        <div className="sync-line" role="status">
+          <span className={`sync-dot ${syncTone(sync)} ${sync.syncing ? "busy" : ""}`} />
+          {syncLine(sync)}
+        </div>
         <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "Refreshing…" : "Refresh"}</button>
       </div>
+
+      {isBehind(sync) && (
+        <div className="msg warn sync-behind">
+          <div>
+            <b>{BEHIND_TITLE}</b>
+            <div>{BEHIND_BODY}</div>
+          </div>
+          <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "Syncing…" : "Retry"}</button>
+        </div>
+      )}
 
       <div className="asset-grid">
         <div className="asset-tile primary">
@@ -106,7 +117,7 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
           </div>
           {zcBusy ? spin : <div className="asset-amount" style={{ color: "var(--color-green)", textShadow: "var(--glow-green)" }}>{fmt(balance)}</div>}
           <div className="asset-sub">
-            {count} coin{count === 1 ? "" : "s"} · all spendable{scanning && " · scanning the chain…"}
+            {count} coin{count === 1 ? "" : "s"} · all spendable
           </div>
           {assets.filter((a) => a.asset_id === "0" && !!a.unbacked).map((a) => (
             <div className="asset-sub" key="unbacked" style={{ color: "var(--zc-warn)" }}>{unbackedNote(a, true)}</div>
@@ -122,7 +133,7 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
               </span>
             </div>
             {assetsBusy ? spin : <div className="asset-amount">{fmtAsset(a.balance, a.decimals)}</div>}
-            <div className="asset-sub">private · anonymous among the whole pool{scanning && " · scanning…"}</div>
+            <div className="asset-sub">private · anonymous among the whole pool</div>
             {!!a.unbacked && <div className="asset-sub" style={{ color: "var(--zc-warn)" }}>{unbackedNote(a, balance >= 10_000)}</div>}
           </div>
         ))}
