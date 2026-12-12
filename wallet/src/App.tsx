@@ -42,7 +42,7 @@ interface PendingSecret {
   created: number;
 }
 
-const VERSION = "0.2.12";
+const VERSION = "0.2.13";
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("loading");
