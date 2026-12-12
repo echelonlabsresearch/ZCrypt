@@ -264,10 +264,25 @@ function mockIdentity() {
   };
 }
 
+// `&stack=1`: several delegations, three of them with one validator, so the grouped list
+// and "Unbond all" can be seen.
+const VAL_A = "407f6c8d5d1db6206f074f0149930f94bf2d4122cb9ed54f6456056d52a51e38";
+const VAL_B = "9b1e03aa77c2d4516f0e8a3c5d2b19f4e6a7083c1d5b2e9f40a6c8d7e3f21b05";
+let stackedDels: { validator_pubkey: string; index: number; legacy: boolean; stake: string; commission_pct: number }[] | null = null;
 function mockDelegations() {
   if (rewardsMode !== "del") return [];
+  if (new URLSearchParams(window.location.search).has("stack")) {
+    stackedDels ??= [
+      { validator_pubkey: VAL_A, index: 1, legacy: false, stake: "1000000000", commission_pct: 10 },
+      { validator_pubkey: VAL_A, index: 2, legacy: false, stake: "2500000000", commission_pct: 10 },
+      { validator_pubkey: VAL_A, index: 4, legacy: false, stake: "500000000", commission_pct: 10 },
+      { validator_pubkey: VAL_B, index: 3, legacy: false, stake: "4000000000", commission_pct: 5 },
+      { validator_pubkey: VAL_B, index: 5, legacy: false, stake: "750000000", commission_pct: 5 },
+    ];
+    return stackedDels;
+  }
   return [{
-    validator_pubkey: "407f6c8d5d1db6206f074f0149930f94bf2d4122cb9ed54f6456056d52a51e38",
+    validator_pubkey: VAL_A,
     index: 1,
     legacy: false,
     stake: "1000000000",
@@ -377,6 +392,14 @@ export function installMock() {
         rewardsClaimed = false;
         return { success: true, data: "Delegated." } satisfies Resp;
       }
+      if (cmd === "undelegate_validator" && stackedDels) {
+        const gone = stackedDels.find((d) => d.index === Number(args?.index));
+        stackedDels = stackedDels.filter((d) => d !== gone);
+        if (gone) rewardsUnbonding = [...rewardsUnbonding, { stake: gone.stake, release_time: String(Math.floor(Date.now() / 1000) + 10 * 86400 + gone.index) }];
+        if (stackedDels.length === 0) rewardsMode = "setup";
+        await new Promise((r) => setTimeout(r, 500));
+        return { success: true, data: "Undelegated. The stake returns after 10 days." } satisfies Resp;
+      }
       if (cmd === "undelegate_validator") {
         rewardsMode = "setup";
         rewardsUnbonding = [{ stake: "1000000000", release_time: String(Math.floor(Date.now() / 1000) + 10 * 86400) }];
@@ -429,6 +452,27 @@ export function installMock() {
       if (cmd === "open_external") {
         w.__mockOpened?.push(String(args?.target ?? ""));
         return { success: true, data: true } satisfies Resp;
+      }
+      // `&merge=1`: a payment merges coins first, so the merge list can be seen.
+      if (new URLSearchParams(window.location.search).has("merge") && ["send_onchain", "send_stealth", "create_bearer", "usdt_redeem", "delegate_validator", "bond_validator"].includes(cmd)) {
+        const asset_id = String(args?.assetId ?? "0");
+        const M = 1_000_000;
+        const view = { asset_id, need: 150 * M, coins: [70, 60, 50, 50, 40, 26].map((v) => v * M), steps: [] as { a: number; b: number; merged: number; state: string }[], of: 2, stage: "merging" };
+        const say = () => window.dispatchEvent(new CustomEvent("merge-progress", { detail: structuredClone(view) }));
+        const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        for (const [a, b] of [[70, 60], [130, 50]]) {
+          view.steps.push({ a: a * M, b: b * M, merged: (a + b) * M, state: "merging" });
+          say();
+          await wait(2500);
+          view.steps[view.steps.length - 1].state = "confirming";
+          say();
+          await wait(2000);
+          view.steps[view.steps.length - 1].state = "done";
+          say();
+        }
+        view.stage = "ready";
+        say();
+        await wait(2500);
       }
       // The send spinner needs a moment on screen. These answers are still invented.
       if (cmd === "create_bearer" || cmd === "send_stealth" || cmd === "send_onchain" || cmd === "withdraw_btc") {

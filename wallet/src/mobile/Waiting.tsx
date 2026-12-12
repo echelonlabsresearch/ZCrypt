@@ -19,6 +19,7 @@ export default function Waiting({
   caption,
   paused = false,
   children,
+  below,
   foot,
 }: {
   title: string;
@@ -32,6 +33,8 @@ export default function Waiting({
   paused?: boolean;
   /** Shown under the text in place of the hint (an error detail). */
   children?: ReactNode;
+  /** Shown under the hint as well as it (the list of coin merges, when there are any). */
+  below?: ReactNode;
   /** Buttons at the bottom of the screen. */
   foot?: ReactNode;
 }) {
@@ -46,6 +49,7 @@ export default function Waiting({
         <h1 className="m-done-title">{title}</h1>
         {subtitle && <p className="m-done-sub">{subtitle}</p>}
         {children ? <div className="m-done-extra">{children}</div> : hint && <p className="m-sync-hint">{hint}</p>}
+        {below}
       </div>
       {foot && <div className="m-done-foot">{foot}</div>}
     </div>

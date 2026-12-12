@@ -4,6 +4,7 @@ import { Btn, dismissKeyboard, Field, Icon, Segmented, Sheet, shareFile, short }
 import ScanOverlay, { addressFromQr } from "./ScanOverlay";
 import Success from "./Success";
 import Waiting from "./Waiting";
+import MergeTrack from "../components/MergeTrack";
 import { useAuth } from "./MobileApp";
 import { bringUpToDate, SEND_STEP1_LINE, SEND_STEP_PCT } from "../lib/sync";
 
@@ -290,6 +291,7 @@ export default function SendScreen({ active, onSent }: { active: boolean; onSent
           pct={SEND_STEP_PCT[stage.step]}
           icon="send"
           caption={`Step ${stage.step} of 2`}
+          below={<MergeTrack assets={assets} then={stage.bearer ? `Then preparing ${stage.pretty}` : `Then sending ${stage.pretty}`} />}
         />
       )}
     </>
