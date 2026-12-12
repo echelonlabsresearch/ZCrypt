@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "zcrypt-wallet"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "argon2",
  "base64 0.22.1",

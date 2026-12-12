@@ -61,8 +61,8 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension: [zcrypt]
               public.mime-type: [application/x-zcrypt]
-        CFBundleShortVersionString: 0.2.12
-        CFBundleVersion: "14"
+        CFBundleShortVersionString: 0.2.13
+        CFBundleVersion: "15"
     entitlements:
       path: zcrypt-wallet_iOS/zcrypt-wallet_iOS.entitlements
     scheme:

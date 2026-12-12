@@ -2360,22 +2360,6 @@ details.card.guide[open] > summary {
   color: var(--zc-text-2);
   font-variant-numeric: tabular-nums;
 }
-.swap-or {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  color: var(--zc-text-3);
-  font-size: 0.78rem;
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
-}
-.swap-or::before,
-.swap-or::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--zc-line-strong);
-}
 .swap-paste {
   display: flex;
   flex-direction: column;
@@ -2422,50 +2406,6 @@ details.card.guide[open] > summary {
   color: var(--zc-cyan);
   font-weight: 700;
 }
-.swap-steps {
-  list-style: none;
-  counter-reset: swap;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1.1rem;
-}
-.swap-steps li {
-  counter-increment: swap;
-  position: relative;
-  padding-left: 2.4rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  align-items: flex-start;
-}
-.swap-steps li > textarea,
-.swap-steps li > .btn-block,
-.swap-steps li > .swap-check {
-  align-self: stretch;
-}
-.swap-steps li::before {
-  content: counter(swap);
-  position: absolute;
-  left: 0;
-  top: -1px;
-  width: 1.6rem;
-  height: 1.6rem;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--zc-cyan);
-  border: 1px solid var(--zc-cyan);
-}
-.swap-steps p {
-  margin: 0;
-  color: var(--zc-text-2);
-  font-size: 0.86rem;
-  line-height: 1.45;
-}
 .swap-step-title {
   font-weight: 650;
   font-size: 0.98rem;
@@ -2502,14 +2442,213 @@ details.card.guide[open] > summary {
 }
 .swap-pending-row {
   display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-}
-.swap-pending-actions {
-  display: flex;
-  gap: 0.9rem;
-  flex-wrap: wrap;
   align-items: center;
+  gap: 0.8rem;
+  width: 100%;
+  text-align: left;
+  background: var(--zc-surface-3);
+  border: 1px solid var(--zc-line-strong);
+  border-radius: 14px;
+  padding: 0.75rem 0.9rem;
+  color: var(--zc-text);
+  cursor: pointer;
+}
+.swap-pending-row:hover,
+.swap-pending-row:focus-visible {
+  border-color: var(--zc-cyan);
+  outline: none;
+}
+.swap-pending-what {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.swap-pending-what span {
+  font-size: 0.8rem;
+  color: var(--zc-text-2);
+}
+.swap-pending-open {
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--zc-cyan);
+}
+.swap-spin {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid rgba(53, 224, 255, 0.22);
+  border-top-color: var(--zc-cyan);
+  animation: m-spin 0.9s linear infinite;
+}
+/* The wizard: a numbered row on top, one thing to do under it. */
+.swap-stepper {
+  list-style: none;
+  margin: 0 0 0.3rem;
+  padding: 0;
+  display: flex;
+  gap: 0.4rem;
+}
+.swap-stepper li {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  position: relative;
+  color: var(--zc-text-3);
+  font-size: 0.72rem;
+  text-align: center;
+}
+.swap-stepper li + li::before {
+  content: "";
+  position: absolute;
+  top: 0.8rem;
+  right: calc(50% + 1.1rem);
+  left: calc(-50% + 1.1rem);
+  height: 2px;
+  border-radius: 2px;
+  background: var(--zc-line-strong);
+}
+.swap-stepper li.done + li::before {
+  background: var(--zc-cyan);
+}
+.swap-stepper-dot {
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 1.5px solid var(--zc-line-strong);
+  font-variant-numeric: tabular-nums;
+}
+.swap-stepper li.now {
+  color: var(--zc-text);
+  font-weight: 650;
+}
+.swap-stepper li.now .swap-stepper-dot {
+  border-color: var(--zc-cyan);
+  color: var(--zc-cyan);
+  box-shadow: 0 0 0 4px rgba(53, 224, 255, 0.14);
+}
+.swap-stepper li.done .swap-stepper-dot {
+  background: var(--zc-cyan);
+  border-color: var(--zc-cyan);
+  color: #04121a;
+}
+.swap-seg {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--zc-surface-3);
+  border: 1px solid var(--zc-line-strong);
+}
+.swap-seg button {
+  flex: 1;
+  border: 0;
+  border-radius: 999px;
+  padding: 0.5rem 0.8rem;
+  background: transparent;
+  color: var(--zc-text-2);
+  font-weight: 600;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+.swap-seg button.on {
+  background: #fff;
+  color: #06090f;
+}
+.swap-step-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.swap-step-head p {
+  margin: 0;
+  color: var(--zc-text-2);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+.swap-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.swap-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.6rem 0 0.2rem;
+  text-align: center;
+}
+.swap-progress .m-sync-ring {
+  width: 170px;
+}
+.swap-progress-title {
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+.swap-track {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  text-align: left;
+  background: var(--zc-surface-3);
+  border: 1px solid var(--zc-line-strong);
+  border-radius: 14px;
+  padding: 0.9rem 1rem;
+}
+.swap-track li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  color: var(--zc-text-3);
+  font-size: 0.9rem;
+}
+.swap-track li::before {
+  content: "";
+  flex: none;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--zc-line-strong);
+}
+.swap-track li.done {
+  color: var(--zc-text-2);
+}
+.swap-track li.done::before {
+  border-color: var(--zc-cyan);
+  background: var(--zc-cyan) center / 10px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.5 3.6' fill='none' stroke='%2304121a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.swap-track li.now {
+  color: var(--zc-text);
+  font-weight: 600;
+}
+.swap-track li.now::before {
+  border-color: rgba(53, 224, 255, 0.22);
+  border-top-color: var(--zc-cyan);
+  animation: m-spin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .swap-spin,
+  .swap-track li.now::before {
+    animation: none;
+  }
 }
 .swap .btn-link {
   align-self: center;

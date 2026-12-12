@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { call, fmtAsset, toBaseAsset, HeldAsset } from "../lib/api";
 import { CopyButton } from "./Share";
+import Ring from "../mobile/Ring";
+import Success from "../mobile/Success";
+import { Icon } from "../mobile/ui";
 
 interface Listed {
   asset_id: string;
@@ -91,23 +94,62 @@ function rate(payAmt: string, payTicker: string, takeAmt: string, takeTicker: st
   return `1 ${payTicker} = ${Number(shown)} ${takeTicker}`;
 }
 
+/** What the screen shows of one swap once it is running: the two amounts and whose lock it is. */
+interface Running {
+  /** This wallet's lock, which is how the swap is found again in the pending list. */
+  escrow: string;
+  role: string;
+  pay: string;
+  receive: string;
+  receiveTicker: string;
+  /** How many steps the wizard that led here has, so the last two keep their numbers. */
+  steps: string[];
+}
+
 type View =
-  | { kind: "home" }
-  /** I asked for a swap: the request to send, then their offer to check. */
-  | { kind: "share"; request: Request }
+  | { kind: "start" }
+  /** I asked for a swap: the request to send. */
+  | { kind: "send"; request: Request }
+  /** Their offer to check: it answers my request, or it arrived on its own. */
+  | { kind: "check"; request: Request | null }
   /** Someone asked me for a swap. */
   | { kind: "asked"; request: Request }
   /** I locked my side for their request: the offer to send back. */
   | { kind: "offer"; request: Request; offer: Offer }
-  /** An offer pasted on its own, with no request of mine before it. */
-  | { kind: "review" };
+  /** Both sides are settling: nothing to do but wait. */
+  | { kind: "swapping"; run: Running }
+  | { kind: "done"; run: Running; outcome: "complete" | "returned" | "ended" };
+
+const ASK_STEPS = ["Amounts", "Send request", "Check offer", "Swapping", "Complete"];
+const ANSWER_STEPS = ["Their request", "Send offer", "Swapping", "Complete"];
+const OFFER_STEPS = ["Check offer", "Swapping", "Complete"];
+
+/** The numbered row at the top of every step: where you are, what is behind and ahead. */
+function Stepper({ steps, at }: { steps: string[]; at: number }) {
+  return (
+    <ol className="swap-stepper" aria-label={`Step ${at + 1} of ${steps.length}: ${steps[at]}`}>
+      {steps.map((s, i) => (
+        <li key={s} className={i < at ? "done" : i === at ? "now" : ""} aria-current={i === at ? "step" : undefined}>
+          <span className="swap-stepper-dot">{i < at ? <Icon name="check" size={13} stroke={3} /> : i + 1}</span>
+          <span className="swap-stepper-label">{s}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+const pendingPay = (p: Pending) => (p.role === "taker" ? `${fmtAsset(Number(p.give_amount), p.give_decimals)} ${p.give_ticker}` : `${fmtAsset(Number(p.take_amount), p.take_decimals)} ${p.take_ticker}`);
+const pendingReceive = (p: Pending) => (p.role === "taker" ? `${fmtAsset(Number(p.take_amount), p.take_decimals)} ${p.take_ticker}` : `${fmtAsset(Number(p.give_amount), p.give_decimals)} ${p.give_ticker}`);
+/** The other side has to lock its ZCRYPT before this wallet locks anything. */
+const waitsForTheirLock = (p: Pending) => p.phase.includes("lock their ZCRYPT first");
 
 /**
- * Swap one coin for another with a person who holds it. Nothing is asked of the user
- * before it is needed: first the two coins, then a message to send, then the reply.
+ * Swap one coin for another with a person who holds it, as a wizard: one thing to do per
+ * step, then a waiting step that needs nothing, then the result.
  */
 export default function AssetSwap({ active }: { active: boolean }) {
-  const [view, setView] = useState<View>({ kind: "home" });
+  const [view, setView] = useState<View>({ kind: "start" });
+  const [mode, setMode] = useState<"ask" | "answer">("ask");
   const [held, setHeld] = useState<HeldAsset[]>([]);
   const [listed, setListed] = useState<Listed[]>([]);
   const [giveId, setGiveId] = useState("0");
@@ -122,6 +164,10 @@ export default function AssetSwap({ active }: { active: boolean }) {
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [note, setNote] = useState("");
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  /** What the settle pass has said since the swap on screen started running. */
+  const said = useRef<string[]>([]);
 
   const load = useCallback(async () => {
     const [h, listedAssets, open] = await Promise.all([
@@ -135,6 +181,7 @@ export default function AssetSwap({ active }: { active: boolean }) {
     setPending(open);
     setGiveId((cur) => (spendable.some((a) => a.asset_id === cur) ? cur : spendable[0]?.asset_id ?? "0"));
     setTakeId((cur) => (listedAssets.some((a) => a.asset_id === cur) ? cur : ""));
+    return open;
   }, []);
 
   useEffect(() => {
@@ -142,34 +189,55 @@ export default function AssetSwap({ active }: { active: boolean }) {
     load().catch((e) => setErr(String(e)));
   }, [active, load]);
 
-  // Finish a swap whose other side has locked, without asking the user to do it.
+  // Finish a swap whose other side has locked, without asking the user to do it. While a
+  // swap is on screen the pass runs more often, and its end moves the wizard to the result.
+  const watching = view.kind === "swapping";
   useEffect(() => {
     if (!active) return;
-    const t = setInterval(async () => {
+    const pass = async () => {
       try {
         const notes = await call<string[]>("swap_asset_settle");
-        if (notes.length) {
-          setNote(notes[notes.length - 1]);
-          setPending(await call<Pending[]>("list_pending_swaps"));
+        const open = await call<Pending[]>("list_pending_swaps");
+        setPending(open);
+        const v = viewRef.current;
+        if (v.kind !== "swapping") {
+          if (notes.length) setNote(notes[notes.length - 1]);
+          return;
         }
+        said.current.push(...notes);
+        if (open.some((p) => p.my_escrow_hex === v.run.escrow)) return;
+        // The swap left the list: the wallet's own words say how it ended. The background
+        // worker may have settled it without this screen hearing, so silence is not success.
+        const all = said.current.join(" ");
+        const outcome = /complete/i.test(all) ? "complete" : /expired|back in this wallet/i.test(all) ? "returned" : "ended";
+        setView({ kind: "done", run: v.run, outcome });
       } catch {
         /* the next pass retries */
       }
-    }, 8_000);
+    };
+    const t = setInterval(pass, watching ? 3_000 : 8_000);
     return () => clearInterval(t);
-  }, [active]);
+  }, [active, watching]);
 
   const give = held.find((a) => a.asset_id === giveId);
   const receiveChoices = listed.filter((a) => a.asset_id !== giveId);
   const take = receiveChoices.find((a) => a.asset_id === takeId) ?? receiveChoices[0];
 
-  function home() {
-    setView({ kind: "home" });
+  function start() {
+    setView({ kind: "start" });
     setErr("");
     setOfferText("");
     setPreview(null);
     setPreviewOf("");
     setPasted("");
+  }
+
+  /** Show a running swap: the one just locked, or one picked from the list. */
+  function watch(p: Pending, steps: string[]) {
+    said.current = [];
+    setErr("");
+    setNote("");
+    setView({ kind: "swapping", run: { escrow: p.my_escrow_hex, role: p.role, pay: pendingPay(p), receive: pendingReceive(p), receiveTicker: p.role === "taker" ? p.take_ticker : p.give_ticker, steps } });
   }
 
   /** The coins are chosen: only now is a one-time swap address made, and the message built. */
@@ -188,7 +256,7 @@ export default function AssetSwap({ active }: { active: boolean }) {
     try {
       const address = await call<string>("swap_receive_address");
       setView({
-        kind: "share",
+        kind: "send",
         request: { payAmount: giveAmt.trim(), payTicker: give.ticker, payId: give.asset_id, receiveAmount: takeAmt.trim(), receiveTicker: take.ticker, receiveId: take.asset_id, address },
       });
     } catch (e) {
@@ -208,7 +276,7 @@ export default function AssetSwap({ active }: { active: boolean }) {
     if (request) return setView({ kind: "asked", request });
     if (text.includes(REQUEST_TAG)) return setErr("That swap request is incomplete. Ask them to copy the whole message again.");
     setOfferText(text);
-    setView({ kind: "review" });
+    setView({ kind: "check", request: null });
     await review(text);
   }
 
@@ -263,16 +331,19 @@ export default function AssetSwap({ active }: { active: boolean }) {
     }
   }
 
-  // Lock exactly the reviewed offer.
-  async function accept() {
+  // Lock exactly the reviewed offer, then wait on the swapping step.
+  async function accept(steps: string[]) {
     setErr("");
     if (!preview || previewOf !== offerText.trim()) return setErr("Check the offer first.");
+    const before = new Set(pending.map((p) => p.my_escrow_hex));
     setBusy("accept");
     try {
       const msg = await call<string>("swap_asset_accept", { ticket: previewOf });
-      home();
-      setNote(msg);
-      await load();
+      const open = await load();
+      const mine = open.find((p) => !before.has(p.my_escrow_hex)) ?? open.find((p) => p.role === "maker");
+      start();
+      if (mine) watch(mine, steps);
+      else setNote(msg);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -284,7 +355,9 @@ export default function AssetSwap({ active }: { active: boolean }) {
     setErr("");
     setBusy("refund");
     try {
-      setNote(await call<string>("swap_asset_refund", { escrowHex: escrow }));
+      const msg = await call<string>("swap_asset_refund", { escrowHex: escrow });
+      said.current.push(msg);
+      setNote(msg);
       await load();
     } catch (e) {
       setErr(String(e));
@@ -295,7 +368,7 @@ export default function AssetSwap({ active }: { active: boolean }) {
 
   const reviewed = preview && previewOf === offerText.trim() ? preview : null;
   // An offer that answers my own request has to say what I asked for.
-  const asked = view.kind === "share" ? view.request : null;
+  const asked = view.kind === "check" ? view.request : null;
   const differs =
     !!reviewed &&
     !!asked &&
@@ -318,181 +391,280 @@ export default function AssetSwap({ active }: { active: boolean }) {
     </div>
   );
 
-  const offerCheck = reviewed && (
-    <div className={`swap-check${differs ? " bad" : ""}`}>
-      <div className="swap-check-title">{differs ? "This is not the swap you asked for" : "Check before you confirm"}</div>
-      {terms(
-        `${fmtAsset(Number(reviewed.pay_amount), reviewed.pay_decimals)} ${reviewed.pay_ticker}`,
-        `${fmtAsset(Number(reviewed.receive_amount), reviewed.receive_decimals)} ${reviewed.receive_ticker}`,
-      )}
-      {Number(reviewed.pay_amount) > Number(reviewed.pay_balance) && (
-        <div className="msg err">This is more {reviewed.pay_ticker} than this wallet can spend.</div>
-      )}
-      <button className="btn-primary btn-block" disabled={busy !== ""} onClick={accept}>
-        {busy === "accept" ? "Locking your side…" : `Confirm: pay ${fmtAsset(Number(reviewed.pay_amount), reviewed.pay_decimals)} ${reviewed.pay_ticker}`}
-      </button>
-      <div className="swap-fine">
-        Both sides finish or both get their coins back. If it does not finish, yours return at block {reviewed.my_timeout.toLocaleString()}. Keep the wallet open until it settles.
+  const offerCheck = (steps: string[]) =>
+    reviewed && (
+      <div className={`swap-check${differs ? " bad" : ""}`}>
+        <div className="swap-check-title">{differs ? "This is not the swap you asked for" : "Check before you confirm"}</div>
+        {terms(
+          `${fmtAsset(Number(reviewed.pay_amount), reviewed.pay_decimals)} ${reviewed.pay_ticker}`,
+          `${fmtAsset(Number(reviewed.receive_amount), reviewed.receive_decimals)} ${reviewed.receive_ticker}`,
+        )}
+        {Number(reviewed.pay_amount) > Number(reviewed.pay_balance) && (
+          <div className="msg err">This is more {reviewed.pay_ticker} than this wallet can spend.</div>
+        )}
+        <button className="btn-primary btn-block" disabled={busy !== ""} onClick={() => accept(steps)}>
+          {busy === "accept" ? "Locking your side…" : `Confirm: pay ${fmtAsset(Number(reviewed.pay_amount), reviewed.pay_decimals)} ${reviewed.pay_ticker}`}
+        </button>
+        <div className="swap-fine">
+          Both sides finish or both get their coins back. If it does not finish, yours return at block {reviewed.my_timeout.toLocaleString()}.
+        </div>
       </div>
-    </div>
-  );
+    );
+
+  const running = view.kind === "swapping" ? pending.find((p) => p.my_escrow_hex === view.run.escrow) : undefined;
 
   return (
     <div className="swap">
-      {view.kind === "home" && (
+      {view.kind === "start" && (
         <>
-          <p className="swap-lead">Swap one coin for another with someone who holds it. Either both of you get what you agreed, or both get your coins back.</p>
-
-          <div className="swap-box">
-            <div className="swap-leg">
-              <div className="swap-leg-head">
-                <span>You pay</span>
-                {give && <span>Available {fmtAsset(give.balance, give.decimals)} {give.ticker}</span>}
-              </div>
-              <div className="swap-leg-row">
-                <input value={giveAmt} onChange={(e) => setGiveAmt(e.target.value)} placeholder="0" inputMode="decimal" aria-label="Amount you pay" />
-                <select value={giveId} onChange={(e) => setGiveId(e.target.value)} aria-label="Coin you pay">
-                  {held.map((a) => (
-                    <option key={a.asset_id} value={a.asset_id}>{a.ticker}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div className="swap-mid" aria-hidden="true">↓</div>
-            <div className="swap-leg">
-              <div className="swap-leg-head">
-                <span>You receive</span>
-              </div>
-              <div className="swap-leg-row">
-                <input value={takeAmt} onChange={(e) => setTakeAmt(e.target.value)} placeholder="0" inputMode="decimal" aria-label="Amount you receive" />
-                <select value={take?.asset_id ?? ""} onChange={(e) => setTakeId(e.target.value)} aria-label="Coin you receive">
-                  {receiveChoices.map((a) => (
-                    <option key={a.asset_id} value={a.asset_id}>{a.ticker}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
+          <Stepper steps={mode === "ask" ? ASK_STEPS : ANSWER_STEPS} at={0} />
+          <div className="swap-seg" role="tablist" aria-label="How this swap starts">
+            <button role="tab" aria-selected={mode === "ask"} className={mode === "ask" ? "on" : ""} onClick={() => { setMode("ask"); setErr(""); }}>Start a swap</button>
+            <button role="tab" aria-selected={mode === "answer"} className={mode === "answer" ? "on" : ""} onClick={() => { setMode("answer"); setErr(""); }}>I have a swap message</button>
           </div>
-          {give && take && rate(giveAmt, give.ticker, takeAmt, take.ticker) && <div className="swap-rate">{rate(giveAmt, give.ticker, takeAmt, take.ticker)}</div>}
-          <button className="btn-primary btn-block" disabled={busy !== ""} onClick={propose}>
-            {busy === "propose" ? "Preparing…" : "Continue"}
-          </button>
 
-          <div className="swap-or"><span>or</span></div>
+          {mode === "ask" && (
+            <>
+              <div className="swap-step-head">
+                <div className="swap-step-title">What do you want to swap?</div>
+                <p>You agree the amounts with the other person first. Either both of you get what you agreed, or both get your coins back.</p>
+              </div>
+              <div className="swap-box">
+                <div className="swap-leg">
+                  <div className="swap-leg-head">
+                    <span>You pay</span>
+                    {give && <span>Available {fmtAsset(give.balance, give.decimals)} {give.ticker}</span>}
+                  </div>
+                  <div className="swap-leg-row">
+                    <input value={giveAmt} onChange={(e) => setGiveAmt(e.target.value)} placeholder="0" inputMode="decimal" aria-label="Amount you pay" />
+                    <select value={giveId} onChange={(e) => setGiveId(e.target.value)} aria-label="Coin you pay">
+                      {held.map((a) => (
+                        <option key={a.asset_id} value={a.asset_id}>{a.ticker}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="swap-mid" aria-hidden="true">↓</div>
+                <div className="swap-leg">
+                  <div className="swap-leg-head">
+                    <span>You receive</span>
+                  </div>
+                  <div className="swap-leg-row">
+                    <input value={takeAmt} onChange={(e) => setTakeAmt(e.target.value)} placeholder="0" inputMode="decimal" aria-label="Amount you receive" />
+                    <select value={take?.asset_id ?? ""} onChange={(e) => setTakeId(e.target.value)} aria-label="Coin you receive">
+                      {receiveChoices.map((a) => (
+                        <option key={a.asset_id} value={a.asset_id}>{a.ticker}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+              {give && take && rate(giveAmt, give.ticker, takeAmt, take.ticker) && <div className="swap-rate">{rate(giveAmt, give.ticker, takeAmt, take.ticker)}</div>}
+              <button className="btn-primary btn-block" disabled={busy !== ""} onClick={propose}>
+                {busy === "propose" ? "Preparing…" : "Next"}
+              </button>
+            </>
+          )}
 
-          <div className="swap-paste">
-            <label htmlFor="swap-paste">Did someone send you a swap message? Paste it here.</label>
-            <textarea id="swap-paste" value={pasted} onChange={(e) => setPasted(e.target.value)} rows={3} placeholder="A swap request, or an offer that starts with zcswap1" />
-            <button className="btn-secondary btn-block" disabled={busy !== "" || !pasted.trim()} onClick={openPasted}>Open it</button>
+          {mode === "answer" && (
+            <div className="swap-paste">
+              <div className="swap-step-head">
+                <div className="swap-step-title">Paste the message they sent you</div>
+                <p>A swap request from someone, or an offer that starts with zcswap1. Nothing is locked by opening it.</p>
+              </div>
+              <textarea id="swap-paste" aria-label="Swap message" value={pasted} onChange={(e) => setPasted(e.target.value)} rows={5} placeholder="Paste here" />
+              <button className="btn-primary btn-block" disabled={busy !== "" || !pasted.trim()} onClick={openPasted}>Next</button>
+            </div>
+          )}
+        </>
+      )}
+
+      {view.kind === "send" && (
+        <>
+          <Stepper steps={ASK_STEPS} at={1} />
+          <div className="swap-step-head">
+            <div className="swap-step-title">Send this message to the other person</div>
+            <p>Any chat or email works. It holds the swap and a one-time address made for it. Nothing is locked yet.</p>
+          </div>
+          {terms(`${view.request.payAmount} ${view.request.payTicker}`, `${view.request.receiveAmount} ${view.request.receiveTicker}`)}
+          <textarea readOnly value={requestText(view.request)} rows={5} onFocus={(e) => e.target.select()} aria-label="Swap request to send" />
+          <CopyButton text={requestText(view.request)} label="Copy message" className="btn-secondary btn-block" />
+          <div className="swap-fine">They paste it into Swap in their wallet, which locks their {view.request.receiveTicker} and gives them an offer to send back to you.</div>
+          <div className="swap-nav">
+            <button className="btn-link" disabled={busy !== ""} onClick={start}>Back</button>
+            <button className="btn-primary" disabled={busy !== ""} onClick={() => { setErr(""); setView({ kind: "check", request: view.request }); }}>I have sent it</button>
           </div>
         </>
       )}
 
-      {view.kind === "share" && (
+      {view.kind === "check" && (
         <>
-          {terms(`${view.request.payAmount} ${view.request.payTicker}`, `${view.request.receiveAmount} ${view.request.receiveTicker}`)}
-          <ol className="swap-steps">
-            <li>
-              <div className="swap-step-title">Send this message to the other person</div>
-              <p>Any chat or email works. It holds the swap and a one-time address made for it. Nothing is locked yet.</p>
-              <textarea readOnly value={requestText(view.request)} rows={4} onFocus={(e) => e.target.select()} />
-              <CopyButton text={requestText(view.request)} label="Copy message" />
-            </li>
-            <li>
-              <div className="swap-step-title">They paste it into Swap in their wallet</div>
-              <p>Their wallet shows them the same swap, locks their {view.request.receiveTicker} and gives them an offer to send back to you.</p>
-            </li>
-            <li>
-              <div className="swap-step-title">Paste the offer they send back</div>
+          <Stepper steps={view.request ? ASK_STEPS : OFFER_STEPS} at={view.request ? 2 : 0} />
+          <div className="swap-step-head">
+            <div className="swap-step-title">{view.request ? "Paste the offer they send back" : "An offer for you"}</div>
+            <p>{view.request ? "It starts with zcswap1. The wallet checks it against the chain before you confirm anything." : "Check the amounts. Nothing is locked until you confirm."}</p>
+          </div>
+          {view.request && (
+            <>
               <textarea
                 value={offerText}
                 onChange={(e) => { setOfferText(e.target.value); setPreview(null); }}
                 rows={3}
                 placeholder="zcswap1…"
+                aria-label="Offer they sent back"
               />
               {!reviewed && (
                 <button className="btn-primary btn-block" disabled={busy !== "" || !offerText.trim()} onClick={() => review(offerText)}>
                   {busy === "preview" ? "Reading the offer…" : "Check the offer"}
                 </button>
               )}
-              {offerCheck}
-            </li>
-          </ol>
-          <button className="btn-link" disabled={busy !== ""} onClick={home}>Start over</button>
+            </>
+          )}
+          {!view.request && busy === "preview" && <div className="swap-fine">Reading the offer…</div>}
+          {offerCheck(view.request ? ASK_STEPS : OFFER_STEPS)}
+          <div className="swap-nav">
+            <button className="btn-link" disabled={busy !== ""} onClick={() => (view.request ? setView({ kind: "send", request: view.request }) : start())}>Back</button>
+          </div>
         </>
       )}
 
       {view.kind === "asked" && (
         <>
-          <div className="swap-step-title">Someone is asking you for this swap</div>
+          <Stepper steps={ANSWER_STEPS} at={0} />
+          <div className="swap-step-head">
+            <div className="swap-step-title">Someone is asking you for this swap</div>
+            {(() => {
+              const mine = held.find((a) => a.asset_id === view.request.receiveId);
+              return (
+                <p>
+                  {mine ? `You have ${fmtAsset(mine.balance, mine.decimals)} ${mine.ticker}.` : `This wallet holds no ${view.request.receiveTicker}.`} Only agree to amounts you have settled with
+                  them. Your coins are locked for this swap alone and come back if it does not finish.
+                </p>
+              );
+            })()}
+          </div>
           {terms(`${view.request.receiveAmount} ${view.request.receiveTicker}`, `${view.request.payAmount} ${view.request.payTicker}`)}
-          {(() => {
-            const mine = held.find((a) => a.asset_id === view.request.receiveId);
-            return (
-              <div className="swap-fine">
-                {mine ? `You have ${fmtAsset(mine.balance, mine.decimals)} ${mine.ticker}.` : `This wallet holds no ${view.request.receiveTicker}.`} Only agree to amounts you
-                have settled with them. Your coins are locked for this swap alone and come back if it does not finish.
-              </div>
-            );
-          })()}
           <button className="btn-primary btn-block" disabled={busy !== ""} onClick={() => answer(view.request)}>
             {busy === "answer" ? "Locking your side…" : `Agree: lock ${view.request.receiveAmount} ${view.request.receiveTicker}`}
           </button>
-          <button className="btn-link" disabled={busy !== ""} onClick={home}>Not now</button>
+          <div className="swap-nav">
+            <button className="btn-link" disabled={busy !== ""} onClick={start}>Not now</button>
+          </div>
         </>
       )}
 
       {view.kind === "offer" && (
         <>
+          <Stepper steps={ANSWER_STEPS} at={1} />
+          <div className="swap-step-head">
+            <div className="swap-step-title">Send this offer back to them</div>
+            <p>
+              {view.offer.locked
+                ? `Your ${view.offer.give_ticker} is locked for this swap. If they never confirm, it comes back at block ${view.offer.my_timeout.toLocaleString()}.`
+                : `Nothing is locked yet. They lock first, then this wallet locks your ${view.offer.give_ticker} on its own.`}
+            </p>
+          </div>
           {terms(`${view.request.receiveAmount} ${view.request.receiveTicker}`, `${view.request.payAmount} ${view.request.payTicker}`)}
-          <ol className="swap-steps">
-            <li>
-              <div className="swap-step-title">Send this offer back to them</div>
-              <p>
-                {view.offer.locked
-                  ? `Your ${view.offer.give_ticker} is locked for this swap. If they never confirm, it comes back at block ${view.offer.my_timeout.toLocaleString()}.`
-                  : `Nothing is locked yet. They lock first, then this wallet locks your ${view.offer.give_ticker} on its own.`}
-              </p>
-              <textarea readOnly value={view.offer.ticket} rows={4} onFocus={(e) => e.target.select()} />
-              <CopyButton text={view.offer.ticket} label="Copy offer" />
-            </li>
-            <li>
-              <div className="swap-step-title">They confirm it in their wallet</div>
-              <p>The swap then finishes on its own. Keep this wallet open until it does. You can follow it under In progress below.</p>
-            </li>
-          </ol>
-          <button className="btn-secondary btn-block" disabled={busy !== ""} onClick={home}>Done</button>
+          <textarea readOnly value={view.offer.ticket} rows={4} onFocus={(e) => e.target.select()} aria-label="Offer to send back" />
+          <CopyButton text={view.offer.ticket} label="Copy offer" className="btn-secondary btn-block" />
+          <div className="swap-nav">
+            <span />
+            <button
+              className="btn-primary"
+              disabled={busy !== ""}
+              onClick={() => {
+                const mine = pending.find((p) => p.ticket === view.offer.ticket) ?? pending.find((p) => p.role === "taker");
+                if (mine) watch(mine, ANSWER_STEPS);
+                else start();
+              }}
+            >
+              I have sent it
+            </button>
+          </div>
         </>
       )}
 
-      {view.kind === "review" && (
+      {view.kind === "swapping" && (
         <>
-          <div className="swap-step-title">An offer for you</div>
-          {busy === "preview" && <div className="swap-fine">Reading the offer…</div>}
-          {offerCheck}
-          <button className="btn-link" disabled={busy !== ""} onClick={home}>Back</button>
+          <Stepper steps={view.run.steps} at={view.run.steps.length - 2} />
+          <div className="swap-progress">
+            <Ring pct={running && waitsForTheirLock(running) ? 12 : 55} label="Swapping">
+              <span className="m-sync-icon"><Icon name="refresh" size={54} stroke={2} /></span>
+            </Ring>
+            <div className="swap-progress-title">Swapping {view.run.pay} for {view.run.receive}</div>
+            <ul className="swap-track">
+              {running && waitsForTheirLock(running) ? (
+                <>
+                  <li className="now">Waiting for them to lock their ZCRYPT</li>
+                  <li>This wallet locks your {view.run.pay}</li>
+                  <li>This wallet collects your {view.run.receive}</li>
+                </>
+              ) : view.run.role === "taker" ? (
+                <>
+                  <li className="done">Your {view.run.pay} is locked</li>
+                  <li className="now">Waiting for them to confirm and lock their side</li>
+                  <li>This wallet collects your {view.run.receive}</li>
+                </>
+              ) : (
+                <>
+                  <li className="done">Your {view.run.pay} is locked</li>
+                  <li className="now">Waiting for them to collect it</li>
+                  <li>This wallet collects your {view.run.receive}</li>
+                </>
+              )}
+            </ul>
+            <div className="swap-fine">
+              Nothing more to do. You can leave this screen, but keep the wallet open until it finishes.
+              {running && !running.can_refund && ` If it does not finish, your coins return at block ${running.my_timeout.toLocaleString()}.`}
+            </div>
+            {running?.can_refund && (
+              <button className="btn-secondary btn-block" disabled={busy !== ""} onClick={() => refund(view.run.escrow)}>
+                {busy === "refund" ? "Taking them back…" : "It took too long: take my coins back"}
+              </button>
+            )}
+          </div>
+          <div className="swap-nav">
+            {running?.ticket ? <CopyButton text={running.ticket} label="Copy offer again" className="btn-link" /> : <span />}
+            <button className="btn-link" onClick={start}>Leave this screen</button>
+          </div>
+        </>
+      )}
+
+      {view.kind === "done" && view.outcome === "complete" && (
+        <Success title="Swap complete!" subtitle={`${view.run.receive} is in your wallet`} onDone={start}>
+          <div className="swap-fine" style={{ textAlign: "center" }}>You paid {view.run.pay}.</div>
+        </Success>
+      )}
+      {view.kind === "done" && view.outcome !== "complete" && (
+        <>
+          <Stepper steps={view.run.steps} at={view.run.steps.length - 1} />
+          <div className="swap-progress">
+            <div className="swap-progress-title">{view.outcome === "returned" ? "The swap did not finish" : "This swap has ended"}</div>
+            <div className="swap-fine">
+              {view.outcome === "returned"
+                ? `Nothing was exchanged. Your ${view.run.pay} is back in this wallet.`
+                : "It is no longer in progress. History shows what arrived in this wallet."}
+            </div>
+          </div>
+          <button className="btn-primary btn-block" onClick={start}>Done</button>
         </>
       )}
 
       {err && <div className="msg err">{err}</div>}
-      {note && <div className="msg ok">{note}</div>}
+      {note && view.kind === "start" && <div className="msg ok">{note}</div>}
 
-      {pending.length > 0 && (
+      {view.kind === "start" && pending.length > 0 && (
         <div className="swap-pending">
           <div className="swap-step-title">In progress</div>
           {pending.map((p) => (
-            <div key={p.my_escrow_hex} className="swap-pending-row">
-              {p.role === "taker"
-                ? terms(`${fmtAsset(Number(p.give_amount), p.give_decimals)} ${p.give_ticker}`, `${fmtAsset(Number(p.take_amount), p.take_decimals)} ${p.take_ticker}`)
-                : terms(`${fmtAsset(Number(p.take_amount), p.take_decimals)} ${p.take_ticker}`, `${fmtAsset(Number(p.give_amount), p.give_decimals)} ${p.give_ticker}`)}
-              <div className="swap-fine">{p.phase}</div>
-              <div className="swap-pending-actions">
-                {p.ticket && <CopyButton text={p.ticket} label="Copy offer" />}
-                <button className="btn-link" disabled={busy !== "" || !p.can_refund} onClick={() => refund(p.my_escrow_hex)}>
-                  {p.can_refund ? "Take my coins back" : `Coins return at block ${p.my_timeout.toLocaleString()}`}
-                </button>
-              </div>
-            </div>
+            <button key={p.my_escrow_hex} className="swap-pending-row" onClick={() => watch(p, p.role === "taker" ? ANSWER_STEPS : ASK_STEPS)}>
+              <span className="swap-spin" aria-hidden="true" />
+              <span className="swap-pending-what">
+                <b>{pendingPay(p)} → {pendingReceive(p)}</b>
+                <span>{p.can_refund ? "It took too long. Open it to take your coins back." : p.phase}</span>
+              </span>
+              <span className="swap-pending-open">Open</span>
+            </button>
           ))}
         </div>
       )}
