@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { call, copySensitive, fmt } from "../lib/api";
+import MergeTrack from "./MergeTrack";
 
 /**
  * Staking home.
@@ -37,6 +38,8 @@ type MyDelegation = {
   commission_pct: number;
 };
 type Claimable = { ready: number; accruing: number; accruing_keys: number };
+/** An unbond waiting for a yes: one delegation, every one with a validator, every one, or the validator itself. */
+type Ask = { kind: "one"; d: MyDelegation } | { kind: "validator"; pk: string } | { kind: "all" } | { kind: "stop" };
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -140,6 +143,11 @@ export default function Rewards({
   const [dels, setDels] = useState<MyDelegation[]>([]);
   const [delLoadErr, setDelLoadErr] = useState("");
   const [delsLoaded, setDelsLoaded] = useState(false);
+  // Rewards and what is staked on one tab, staking more on the other.
+  const [tab, setTab] = useState<"rewards" | "more">("rewards");
+  // Unbonding locks stake for 10 days, so every unbond is asked for twice.
+  const [ask, setAsk] = useState<Ask | null>(null);
+  const [unbondAt, setUnbondAt] = useState("");
 
   const loadValidators = useCallback(async () => {
     try {
@@ -353,21 +361,135 @@ export default function Rewards({
     }
   }
 
-  async function undelegate(d: MyDelegation) {
+  /** Unbond each of `list`, one after the other. Stops at the first that fails and says how far it got. */
+  async function undelegate(list: MyDelegation[]) {
     setDelErr("");
     setDelBusy(true);
+    let done = 0;
     try {
-      await call<string>("undelegate_validator", {
-        validatorPubkeyHex: d.validator_pubkey,
-        index: d.index,
-        legacy: d.legacy,
-      });
-      await refreshPositions();
+      for (const d of list) {
+        setUnbondAt(list.length > 1 ? `${done + 1} of ${list.length}` : "");
+        await call<string>("undelegate_validator", {
+          validatorPubkeyHex: d.validator_pubkey,
+          index: d.index,
+          legacy: d.legacy,
+        });
+        done++;
+      }
     } catch (e) {
-      setDelErr(String(e));
+      setDelErr(list.length > 1 ? `Unbonded ${done} of ${list.length}, then: ${String(e)}` : String(e));
     } finally {
+      setUnbondAt("");
       setDelBusy(false);
+      await refreshPositions().catch(() => {});
     }
+  }
+
+  function askedDelegations(a: Ask): MyDelegation[] {
+    if (a.kind === "one") return [a.d];
+    if (a.kind === "validator") return dels.filter((d) => d.validator_pubkey === a.pk);
+    return a.kind === "all" ? dels : [];
+  }
+
+  /** The "are you sure" for an unbond. It takes the place of the buttons that opened it. */
+  function confirmPanel(a: Ask) {
+    const list = askedDelegations(a);
+    const total = list.reduce((t, d) => t + Number(d.stake), 0);
+    const what =
+      a.kind === "stop"
+        ? "Stop validating?"
+        : a.kind === "one"
+          ? `Unbond ${zcrypt(a.d.stake)} from ${shortPk(a.d.validator_pubkey)}?`
+          : a.kind === "validator"
+            ? `Unbond all ${list.length} delegations with ${shortPk(a.pk)}, ${zcrypt(total)}?`
+            : `Unbond all ${list.length} delegations, ${zcrypt(total)}?`;
+    const detail =
+      a.kind === "stop"
+        ? "Your validator leaves the active set and stops earning now. The stake comes back to this wallet after 10 days."
+        : "It stops earning now and comes back to this wallet after 10 days. This cannot be undone.";
+    return (
+      <div className="rewards-confirm" role="alertdialog" aria-label={what}>
+        <p className="rewards-confirm-q">{what}</p>
+        <p className="rewards-d">{detail}</p>
+        <div className="rewards-confirm-btns">
+          <button className="btn-secondary" onClick={() => setAsk(null)}>Cancel</button>
+          <button
+            className="btn-primary"
+            onClick={() => {
+              setAsk(null);
+              if (a.kind === "stop") void unbond();
+              else void undelegate(list);
+            }}
+          >
+            {a.kind === "stop" ? "Stop validating" : "Unbond"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  /**
+   * The delegations, one line per validator. Every delegation has a key of its own, so
+   * staking with one validator several times makes several of them: they are added up
+   * here and listed under the line, each with its own unbond.
+   */
+  function delegationList() {
+    const groups = new Map<string, MyDelegation[]>();
+    for (const d of dels) groups.set(d.validator_pubkey, [...(groups.get(d.validator_pubkey) ?? []), d]);
+    return (
+      <div className="rewards-scroll">
+        {[...groups.entries()].map(([pk, list]) => {
+          const total = list.reduce((t, d) => t + Number(d.stake), 0);
+          const label = `${shortPk(pk)} · ${list[0].commission_pct}%`;
+          if (list.length === 1) {
+            return (
+              <div className="rewards-stat" key={pk}>
+                <span className="lab">{label}</span>
+                <span className="val">
+                  {zcrypt(total)}
+                  <button className="copy-btn" disabled={delBusy} onClick={() => setAsk({ kind: "one", d: list[0] })}>Unbond</button>
+                </span>
+              </div>
+            );
+          }
+          return (
+            <details className="rewards-group" key={pk}>
+              <summary className="rewards-stat">
+                <span className="lab">{label} · {list.length} delegations</span>
+                <span className="val">{zcrypt(total)}</span>
+              </summary>
+              {list.map((d) => (
+                <div className="rewards-stat sub" key={`${d.index}:${d.legacy}`}>
+                  <span className="lab">Delegation {d.legacy ? "(first key)" : `#${d.index}`}</span>
+                  <span className="val">
+                    {zcrypt(d.stake)}
+                    <button className="copy-btn" disabled={delBusy} onClick={() => setAsk({ kind: "one", d })}>Unbond</button>
+                  </span>
+                </div>
+              ))}
+              <div className="rewards-stat sub">
+                <span className="lab" />
+                <button className="copy-btn" disabled={delBusy} onClick={() => setAsk({ kind: "validator", pk })}>Unbond all with {shortPk(pk)}</button>
+              </div>
+            </details>
+          );
+        })}
+      </div>
+    );
+  }
+
+  /** The unbond button under Withdraw, or the question it opened. */
+  function unbondActions() {
+    if (ask && ask.kind !== "stop") return confirmPanel(ask);
+    return (
+      <button
+        className="btn-secondary btn-block"
+        disabled={delBusy || dels.length === 0}
+        onClick={() => setAsk(dels.length === 1 ? { kind: "one", d: dels[0] } : { kind: "all" })}
+      >
+        {delBusy ? `Unbonding${unbondAt ? ` ${unbondAt}` : ""}…` : dels.length === 1 ? "Unbond" : "Unbond all"}
+      </button>
+    );
   }
 
   const queued = new Set(unbonding.map(noticeId));
@@ -382,7 +504,7 @@ export default function Rewards({
   function pendingPanel() {
     if (notices.length === 0 && !unbondErr) return null;
     return (
-      <section className="rewards-pending">
+      <section className="rewards-pending rewards-scroll">
         {unbondErr && <div className="msg err">Could not refresh unbonding: {unbondErr}</div>}
         {notices.map((u) => {
           const due = Number(u.release_time) <= nowSec;
@@ -465,34 +587,22 @@ export default function Rewards({
           {bondErr && <div className="msg err">{bondErr}</div>}
           <div className="rewards-actions">
             {withdrawButton()}
-            <button className="btn-secondary btn-block" disabled={bonding} onClick={unbond}>
-              {bonding ? "Stopping…" : "Stop validating"}
-            </button>
+            {ask?.kind === "stop" ? (
+              confirmPanel(ask)
+            ) : (
+              <button className="btn-secondary btn-block" disabled={bonding} onClick={() => setAsk({ kind: "stop" })}>
+                {bonding ? "Stopping…" : "Stop validating"}
+              </button>
+            )}
           </div>
         </section>
         {dels.length > 0 && (
           <section className="rewards-dash">
             <h2>Also delegated</h2>
             <p className="rewards-lead">This stake is with another validator. Unbonding it takes 10 days and does not stop your own validator.</p>
-            {dels.map((d) => (
-              <div className="rewards-stat" key={`${d.validator_pubkey}:${d.index}:${d.legacy}`}>
-                <span className="lab">{shortPk(d.validator_pubkey)} · {d.commission_pct}%</span>
-                <span className="val">{zcrypt(d.stake)}</span>
-              </div>
-            ))}
+            {delegationList()}
             {delErr && <div className="msg err">{delErr}</div>}
-            <div className="rewards-actions">
-              {dels.map((d) => (
-                <button
-                  key={`${d.validator_pubkey}:${d.index}:unbond`}
-                  className="btn-secondary btn-block"
-                  disabled={delBusy}
-                  onClick={() => undelegate(d)}
-                >
-                  {delBusy ? "Working on-chain…" : `Unbond from ${shortPk(d.validator_pubkey)}`}
-                </button>
-              ))}
-            </div>
+            <div className="rewards-actions">{unbondActions()}</div>
           </section>
         )}
       </>
@@ -510,7 +620,7 @@ export default function Rewards({
         <p className="rewards-lead">
           {one
             ? `Staked with ${shortPk(one.validator_pubkey)}. You earn a share of that validator's rewards, minus its ${one.commission_pct}% commission.`
-            : "You have stake with more than one validator. Each unbond takes 10 days."}
+            : `You have ${dels.length} delegations. Each unbond takes 10 days.`}
         </p>
         {claimRows()}
         <div className="rewards-stat">
@@ -523,12 +633,7 @@ export default function Rewards({
             <span className="val">{zcrypt(one.stake)}</span>
           </div>
         ) : (
-          dels.map((d) => (
-            <div className="rewards-stat" key={`${d.validator_pubkey}:${d.index}:${d.legacy}`}>
-              <span className="lab">{shortPk(d.validator_pubkey)} · {d.commission_pct}%</span>
-              <span className="val">{zcrypt(d.stake)}</span>
-            </div>
-          ))
+          delegationList()
         )}
         <p className="rewards-foot">
           Earned from delegating is what is still on the ledger: the amount available now, plus what is still under the 1 ZCRYPT minimum.
@@ -537,16 +642,7 @@ export default function Rewards({
         {delErr && <div className="msg err">{delErr}</div>}
         <div className="rewards-actions">
           {withdrawButton()}
-          {dels.map((d) => (
-            <button
-              key={`${d.validator_pubkey}:${d.index}:unbond`}
-              className="btn-secondary btn-block"
-              disabled={delBusy}
-              onClick={() => undelegate(d)}
-            >
-              {delBusy ? "Working on-chain…" : one ? "Unbond" : `Unbond from ${shortPk(d.validator_pubkey)}`}
-            </button>
-          ))}
+          {unbondActions()}
         </div>
       </section>
     );
@@ -580,6 +676,8 @@ export default function Rewards({
             {delBusy ? "Delegating…" : "Delegate"}
           </button>
         </div>
+        {delErr && <div className="msg err">{delErr}</div>}
+        {delBusy && <MergeTrack assets={[]} then="Then the delegation itself" />}
       </section>
     );
   }
@@ -718,9 +816,11 @@ export default function Rewards({
 
         <div className="c l r17 pad-bot">
           {bondErr && <div className="msg err">{bondErr}</div>}
+          {bonding && <MergeTrack assets={[]} then="Then the bond itself" />}
         </div>
         <div className="c r r17 pad-bot">
           {delErr && <div className="msg err">{delErr}</div>}
+          {delBusy && <MergeTrack assets={[]} then="Then the delegation itself" />}
         </div>
       </div>
     );
@@ -771,24 +871,32 @@ export default function Rewards({
           {err && <div className="msg err">{err}</div>}
           {identErr && <div className="msg err">{identErr}</div>}
           {delLoadErr && mode === "run" && <div className="msg err">{delLoadErr}</div>}
-          {pendingPanel()}
-          {mode === "run" && ident ? (
+          {mode !== "setup" && (
+            <div className="swap-seg rewards-tabs" role="tablist" aria-label="Staking">
+              <button role="tab" aria-selected={tab === "rewards"} className={tab === "rewards" ? "on" : ""} onClick={() => setTab("rewards")}>Staking Rewards</button>
+              <button role="tab" aria-selected={tab === "more"} className={tab === "more" ? "on" : ""} onClick={() => setTab("more")}>Stake More</button>
+            </div>
+          )}
+          {mode === "setup" ? (
             <>
-              {validatorDash(ident)}
-              {delegateMore()}
+              {pendingPanel()}
+              {setupBoard()}
+              {feeCard()}
             </>
-          ) : mode === "del" ? (
+          ) : tab === "rewards" ? (
             <>
-              {/* What is staked comes first; staking more stays one scroll below it. */}
-              <div className="rewards-stage single">{delegateDash()}</div>
-              <h3 className="rewards-more">Stake more</h3>
+              {pendingPanel()}
+              {mode === "run" && ident ? validatorDash(ident) : <div className="rewards-stage single">{delegateDash()}</div>}
+              {feeCard()}
+            </>
+          ) : mode === "run" ? (
+            delegateMore()
+          ) : (
+            <>
               <p className="rewards-more-sub">Delegate again, to the same validator or another one, or run a validator of your own.</p>
               {setupBoard()}
             </>
-          ) : (
-            setupBoard()
           )}
-          {feeCard()}
         </div>
       )}
     </div>

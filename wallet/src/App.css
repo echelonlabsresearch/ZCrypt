@@ -3310,3 +3310,59 @@ details.card.guide[open] > summary {
   color: var(--color-text-dim);
   font-size: 0.88rem;
 }
+
+/* Staking: the two tabs, lists that scroll in place, grouped delegations, and the
+   question an unbond asks before it is sent. */
+.rewards-tabs {
+  max-width: 520px;
+  margin: 0 auto 1.2rem;
+}
+.rewards-tabs button {
+  white-space: nowrap;
+}
+.rewards-scroll {
+  max-height: 17rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.rewards-stat .val .copy-btn {
+  margin-left: 0.8rem;
+}
+.rewards-group > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.rewards-group > summary::-webkit-details-marker {
+  display: none;
+}
+.rewards-group > summary .lab::before {
+  content: "▸";
+  display: inline-block;
+  width: 1.1em;
+  color: var(--zc-text-3);
+}
+.rewards-group[open] > summary .lab::before {
+  content: "▾";
+}
+.rewards-stat.sub {
+  padding-left: 1.1em;
+  font-size: 0.92em;
+}
+.rewards-confirm {
+  border: 1px solid var(--zc-line-strong);
+  border-radius: 14px;
+  padding: 1rem 1.1rem;
+  background: var(--zc-surface-3);
+}
+.rewards-confirm-q {
+  margin: 0 0 0.35rem;
+  font-weight: 600;
+}
+.rewards-confirm-btns {
+  display: flex;
+  gap: 0.6rem;
+  margin-top: 0.9rem;
+}
+.rewards-confirm-btns button {
+  flex: 1;
+}

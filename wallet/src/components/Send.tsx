@@ -15,6 +15,7 @@ import {
   usdtRedeem,
   type UsdtInfo,
 } from "../lib/api";
+import MergeTrack from "./MergeTrack";
 import { listen } from "@tauri-apps/api/event";
 import Success from "../mobile/Success";
 import Waiting from "../mobile/Waiting";
@@ -449,6 +450,7 @@ export default function Send({
           subtitle={live?.phase || copy.subtitle}
           pct={live?.percent ?? 0}
           hint="Keep the wallet open. You can leave this screen: History shows the progress."
+          below={<MergeTrack assets={assets} then="Then the withdrawal itself" />}
           foot={
             <Btn
               kind="secondary"
@@ -473,6 +475,7 @@ export default function Send({
           title={copy.title}
           subtitle={live?.phase || copy.subtitle}
           hint="Keep the wallet open. You can leave this screen: History shows the progress."
+          below={<MergeTrack assets={assets} then="Then the withdrawal itself" />}
           foot={
             <Btn
               kind="secondary"
@@ -499,6 +502,7 @@ export default function Send({
           hint="Keep the wallet open. This takes a few seconds."
           pct={SEND_STEP_PCT[phase.step]}
           caption={`Step ${phase.step} of 2`}
+          below={<MergeTrack assets={assets} then={phase.what === "payment" ? `Then sending ${phase.pretty}` : `Then preparing ${phase.pretty}`} />}
         />
       );
     }

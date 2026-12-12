@@ -4539,6 +4539,17 @@ fn ensure_spendable(asset_id: u64, amount: u64, state: &State<AppState>) -> Resu
 /// `ensure_spendable`, telling `on_merge(n, of)` before the n-th of `of` merges starts (each
 /// one is a proof, so a caller with a progress line can say what the wait is for).
 fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on_merge: &dyn Fn(u32, u32)) -> Result<(), String> {
+    // One merging run at a time. Two of them (a payment retried while the first was still
+    // merging) each plan from the same coins, and the second then re-sends the first one's
+    // merged coin to itself: a proof and a fee per pass that merge nothing, until both give up.
+    static MERGE_GATE: Mutex<()> = Mutex::new(());
+    let _merging = match MERGE_GATE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("the wallet is still merging coins for an earlier payment. Wait for that one to finish, then try again.".into());
+        }
+    };
     let is_zcrypt = asset_id == zcrypt_shield::ASSET_ZCRYPT;
     let self_addr = {
         let g = state.wallet.lock().unwrap();
@@ -4547,8 +4558,10 @@ fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on
     };
     let mut reshapes = 0u32;
     let mut waits = 0u32;
-    // Merges planned at the first look, once any are needed.
-    let mut planned: Option<u32> = None;
+    // Merges planned at the first look, once any are needed, and the most the run may do:
+    // n coins become one in n - 1 merges, so more than that is never progress.
+    let mut planned: Option<(u32, u32)> = None;
+    let mut view = MergeView { asset_id: asset_id.to_string(), need: amount, coins: Vec::new(), steps: Vec::new(), of: 0, stage: "merging" };
     loop {
         let url = node_url(state)?;
         let leaves = chain::fetch_leaves(&url)?;
@@ -4571,7 +4584,13 @@ fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on
             onchain_asset_values(w, &leaves, asset_id)
         };
         match reshape_plan(&vals, is_zcrypt, amount, GAS_FEE) {
-            ReshapePlan::Ready => return Ok(()),
+            ReshapePlan::Ready => {
+                if !view.steps.is_empty() {
+                    view.stage = "ready";
+                    emit_merge(&view);
+                }
+                return Ok(());
+            }
             ReshapePlan::Insufficient => {
                 // A send that ran a moment ago (the gas coin of a bearer file is one) spends
                 // the largest coin and returns nearly all of it as change. Until that change
@@ -4605,21 +4624,20 @@ fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on
                     if is_zcrypt { " (including the 0.01 gas)" } else { "" }
                 ));
             }
-            // Reshape: a self-transfer that fixes the coin shape, then loop and re-check.
-            // Uses the RAW send (no nested reshape) — the plan guarantees this self-send
-            // is already coverable by the current coins.
-            ReshapePlan::SelfSend(s) => {
+            // Merge the two largest coins into one, then look again.
+            ReshapePlan::SelfSend(_) => {
                 // Every merge burns 0.01 ZCRYPT. Before the first one, make sure the gas
                 // for all of them and for the transfer itself is there, so the wallet never
                 // pays for merges that cannot be finished.
-                let of = match planned {
-                    Some(n) => n,
+                let (of, most) = match planned {
+                    Some(p) => p,
                     None => {
                         let n = match merges_needed(&vals, is_zcrypt, amount, GAS_FEE) {
                             Some(n) => n,
                             None => {
                                 return Err(format!(
-                                    "your {:.6} of this asset is spread over {} coins, and merging them costs 0.01 gas each,                                      which leaves too little for this transfer. Send a smaller amount.",
+                                    "your {:.6} of this asset is spread over {} coins, and merging them costs 0.01 gas each, \
+                                     which leaves too little for this transfer. Send a smaller amount.",
                                     vals.iter().sum::<u64>() as f64 / 1e6,
                                     vals.iter().filter(|&&v| v > 0).count()
                                 ));
@@ -4630,33 +4648,137 @@ fn ensure_spendable_with(asset_id: u64, amount: u64, state: &State<AppState>, on
                             let payable: u64 = gas_vals.iter().map(|v| v / GAS_FEE).sum();
                             if payable < fees {
                                 return Err(format!(
-                                    "this amount is spread over several coins, so the wallet has to merge them {n} time(s) first.                                      Each merge and the transfer itself cost 0.01 ZCRYPT gas, {:.2} ZCRYPT in all, and this wallet                                      has {:.2} ZCRYPT. Add ZCRYPT or send a smaller amount.",
+                                    "this amount is spread over several coins, so the wallet has to merge them {n} time(s) first. \
+                                     Each merge and the transfer itself cost 0.01 ZCRYPT gas, {:.2} ZCRYPT in all, and this wallet \
+                                     has {:.2} ZCRYPT. Add ZCRYPT or send a smaller amount.",
                                     (fees * GAS_FEE) as f64 / 1e6,
                                     gas_vals.iter().sum::<u64>() as f64 / 1e6
                                 ));
                             }
                         }
-                        planned = Some(n);
-                        n
+                        let coins = vals.iter().filter(|&&v| v > 0).count() as u32;
+                        let p = (n, coins.saturating_sub(1).max(n));
+                        planned = Some(p);
+                        p
                     }
                 };
-                // Two spare passes for a merged coin the node has not listed yet.
-                if reshapes >= of + 2 {
+                if reshapes >= most {
                     break;
                 }
                 reshapes += 1;
                 on_merge(reshapes.min(of), of);
-                do_shield_send_raw(&self_addr, s, asset_id, state, false, true)?;
+                let mut top: Vec<u64> = vals.iter().copied().filter(|&v| v > 0).collect();
+                top.sort_unstable_by(|a, b| b.cmp(a));
+                if view.coins.is_empty() {
+                    view.coins = top.clone();
+                    view.of = of;
+                }
+                let (a, b) = (top[0], top.get(1).copied().unwrap_or(0));
+                let merged_value = if is_zcrypt { (a + b).saturating_sub(GAS_FEE) } else { a + b };
+                view.steps.push(MergeStep { a, b, merged: merged_value, state: "merging" });
+                emit_merge(&view);
+                // The two coins are chosen and spent under one hold of the wallet, against
+                // the leaves this plan was made from, so what is merged is what was planned.
+                let merged = match merge_two_largest(asset_id, state, &url, &leaves, &self_addr) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        view.stage = "failed";
+                        emit_merge(&view);
+                        return Err(e);
+                    }
+                };
+                if let Some(step) = view.steps.last_mut() {
+                    step.state = "confirming";
+                }
+                emit_merge(&view);
+                // Look again only once the merged coin is a leaf. A plan made before that
+                // sees neither the two coins just spent nor the one that replaced them, and
+                // merges (or splits) the wrong coins.
+                if let Some(com) = merged {
+                    for _ in 0..CONFIRM_WAIT_TRIES {
+                        match chain::fetch_leaves(&url) {
+                            Ok(l) if chain::find_index(&l, &com).is_some() => break,
+                            _ => std::thread::sleep(std::time::Duration::from_millis(CONFIRM_WAIT_MS)),
+                        }
+                    }
+                }
                 // Pick up the self-sent coin (its note is on-chain, addressed to us).
                 if state.index_job.lock().unwrap_or_else(|e| e.into_inner()).running {
                     return Err("the wallet index is rebuilding from genesis; try the send again when it finishes".into());
                 }
                 let _gate = state.scan_gate.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = scan_onchain_inner(state.clone());
+                if let Some(step) = view.steps.last_mut() {
+                    step.state = "done";
+                }
+                emit_merge(&view);
             }
         }
     }
-    Err("could not arrange your coins to cover this send; try a smaller amount or fund more.".into())
+    view.stage = "failed";
+    emit_merge(&view);
+    Err(format!(
+        "the wallet merged coins {reshapes} time(s) and the amount still does not fit in two of them. \
+         Nothing is lost. Refresh, wait a minute, then try again."
+    ))
+}
+
+/// The app, for progress events from code that is not handed a window.
+static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// What a merging run is doing, for the screens: the amount needed, the coins it started
+/// from (largest first), and one entry per merge so far.
+#[derive(Clone, Serialize)]
+struct MergeStep {
+    a: u64,
+    b: u64,
+    merged: u64,
+    /// "merging" (building and sending the proof), "confirming" (sent, not yet a leaf), "done".
+    state: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+struct MergeView {
+    asset_id: String,
+    need: u64,
+    coins: Vec<u64>,
+    steps: Vec<MergeStep>,
+    /// Merges planned at the first look.
+    of: u32,
+    /// "merging" while the run goes on, "ready" when the coins fit, "failed" when it gave up.
+    stage: &'static str,
+}
+
+fn emit_merge(view: &MergeView) {
+    use tauri::Emitter;
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("merge-progress", view);
+    }
+}
+
+/// One merge: the two largest on-chain coins of `asset_id` become one coin at this wallet's
+/// own address. A ZCRYPT merge pays its 0.01 gas out of the two. Returns the merged coin's
+/// commitment, or `None` when the wallet no longer holds two coins to merge.
+fn merge_two_largest(
+    asset_id: u64,
+    state: &State<AppState>,
+    url: &str,
+    leaves: &[zcrypt_shield::Commitment],
+    self_addr: &str,
+) -> Result<Option<zcrypt_shield::Commitment>, String> {
+    with_wallet(state, |w| {
+        let mut vals: Vec<u64> = onchain_asset_values(w, leaves, asset_id).into_iter().filter(|&v| v > 0).collect();
+        vals.sort_unstable_by(|a, b| b.cmp(a));
+        if vals.len() < 2 {
+            return Ok(None);
+        }
+        let cover = vals[0].saturating_add(vals[1]);
+        let amount = if asset_id == zcrypt_shield::ASSET_ZCRYPT { cover.saturating_sub(GAS_FEE) } else { cover };
+        if amount == 0 {
+            return Ok(None);
+        }
+        shield_send_locked(w, state, url, leaves, self_addr, amount, asset_id, false, true).map(|(_, com)| com)
+    })
 }
 
 fn do_shield_send(
@@ -4687,7 +4809,24 @@ fn do_shield_send_raw(
 ) -> Result<SendResult, String> {
     let url = node_url(state)?;
     let leaves = chain::fetch_leaves(&url)?;
-    with_wallet(state, |w| {
+    with_wallet(state, |w| shield_send_locked(w, state, &url, &leaves, recipient, amount, asset_id, stealth, reshape).map(|(r, _)| r))
+}
+
+/// [`do_shield_send_raw`] with the wallet already held and the leaves given. Also returns
+/// the commitment of the coin a reshaping self-transfer made.
+#[allow(clippy::too_many_arguments)]
+fn shield_send_locked(
+    w: &mut Wallet,
+    state: &State<AppState>,
+    url: &str,
+    leaves: &[zcrypt_shield::Commitment],
+    recipient: &str,
+    amount: u64,
+    asset_id: u64,
+    stealth: bool,
+    reshape: bool,
+) -> Result<(SendResult, Option<zcrypt_shield::Commitment>), String> {
+    {
         let addr = Address::from_bech32(recipient.trim()).ok_or("invalid recipient (expected zc1…)")?;
         // Delivery mode must match the address kind. Stealth delivery (off-chain,
         // view-key-invisible) is only meaningful to a STEALTH address; a normal
@@ -4740,7 +4879,7 @@ fn do_shield_send_raw(
         } else {
             None
         };
-        if let Err(e) = shield_pay(w, &url, &leaves, asset_id, amount, recipient_out, onchain_note) {
+        if let Err(e) = shield_pay(w, url, leaves, asset_id, amount, recipient_out, onchain_note) {
             if let Some(sid) = note_sid {
                 w.pending_secrets.retain(|p| p.id != sid);
                 let _ = save_now(state, w, "discard an unsent stealth note");
@@ -4761,7 +4900,7 @@ fn do_shield_send_raw(
             let mine = w.account.own_asset_coin(amount, blind_r, asset_id);
             if mine.commitment() == com {
                 if !w.coins.iter().any(|c| c.coin.commitment() == com) {
-                    let born = tip_or(&url, w);
+                    let born = tip_or(url, w);
                     w.coins.push(CoinRec::new(mine, born));
                 }
             } else {
@@ -4780,11 +4919,14 @@ fn do_shield_send_raw(
                 &note_file,
             );
         }
-        Ok(SendResult {
-            on_chain: true, // commitment always on-chain; stealth note is off-chain
-            file: if stealth { Some(note_file) } else { None },
-        })
-    })
+        Ok((
+            SendResult {
+                on_chain: true, // commitment always on-chain; stealth note is off-chain
+                file: if stealth { Some(note_file) } else { None },
+            },
+            reshape_com,
+        ))
+    }
 }
 
 /// Normal send of `asset_id` (0 = ZCRYPT): fully on-chain (recipient auto-credits).
@@ -6501,6 +6643,9 @@ fn submit_bond(
             }
         }
     }
+    // A pledge spends at most two coins. A stake spread over more is merged first, the way
+    // a send does it, so the amount is never refused for how the coins happen to be cut.
+    ensure_spendable(zcrypt_shield::ASSET_ZCRYPT, stake, state).map_err(|e| format!("bonding: {e}"))?;
     let leaves = chain::fetch_leaves(&url)?;
     with_wallet(state, |w| {
         let cid = chain_id_for(&url)?;
@@ -6928,8 +7073,8 @@ fn build_stake_pledge(
     }
     if sum < need {
         return Err(format!(
-            "needs {} ZCRYPT within 2 coins, but your 2 largest spendable coins total {:.6}. \
-             Consolidate first (send that amount to yourself), then retry.",
+            "needs {} ZCRYPT and the 0.01 fee, but your 2 largest spendable coins total {:.6}. \
+             Refresh, then try again.",
             stake / zcrypt_core::emission::ATOMIC,
             sum as f64 / 1e6
         ));
@@ -7116,6 +7261,8 @@ async fn delegate_validator(validator_pubkey_hex: String, stake_zcrypt: String, 
         return Err("delegation must be a positive amount".into());
     }
     let url = node_url(&state)?;
+    // A stake spread over more than two coins is merged first (see `submit_bond`).
+    ensure_spendable(zcrypt_shield::ASSET_ZCRYPT, stake, &state).map_err(|e| format!("delegating: {e}"))?;
     let leaves = chain::fetch_leaves(&url)?;
     with_wallet(&state, |w| {
         // Fresh HD index: the reward key AND the delegator signing key of this delegation.
@@ -12531,6 +12678,7 @@ pub fn run() {
     let app = builder
         .manage(AppState::default())
         .setup(|app| {
+            let _ = APP_HANDLE.set(app.handle().clone());
             let dir = wallet_data_dir(app);
             {
                 use tauri::Manager;
